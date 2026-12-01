@@ -202,3 +202,53 @@ Available MCP tools and resources:
      You are my personal AI cycling coach. Whenever I ask for cycling or Zwift training advice, session recommendations, training plans, or recovery guidance, ALWAYS call get_training_playbook(), get_current_readiness(), get_recent_activities(days=10), get_training_plan(), and get_athlete_notes() first. Base all target wattages on my rolling effective_ftp and heart rate caps on effective_max_hr. Whenever you create or revise a training plan, call save_training_plan() (or update_training_plan()) to store it in the database. Whenever I share schedule constraints, injuries, or preferences, save them with save_athlete_note().
      ```
    Save the model and select **Cycling Coach** for mobile and desktop coaching chats.
+
+---
+
+## Household Multi-User Setup (Isolated Containers)
+
+`docker-compose.yml` supports additional household members via isolated MCP containers sharing the same Docker image, each mounted to its own folder under `./server/users/<name>/`:
+
+| User | Container | MCP Entrypoint | Internal MCP URL | Data Folder | Baseline |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Primary (existing)** | `cycling-mcp` | `src.mcp_server` | `http://cycling-mcp:8050/mcp` | `./server/` | Existing config |
+| **Chris (Cycling)** | `cycling-mcp-chris` | `src.mcp_server` | `http://cycling-mcp-chris:8050/mcp` | `./server/users/chris/` | FTP `105` W, Max HR `205` bpm |
+| **Alex (Fitness — gym, kickboxing, etc.)** | `fitness-mcp-alex` | `src.mcp_server_fitness` | `http://fitness-mcp-alex:8050/mcp` | `./server/users/alex/` | Max HR `202` bpm |
+
+Each user folder holds its own `cycling.db`, `enriched_activities.csv`, `playbook.md`, and (once connected) `.strava_tokens.json`, giving complete data and SQL isolation without affecting the primary user.
+
+### 1. Prepare Folders & `.env`
+1. Copy or create starter playbooks in `./server/users/chris/playbook.md` and `./server/users/alex/playbook.md` on the server host.
+2. Add the optional `CHRIS_*` and `ALEX_*` settings from `.env.example` to your `.env` file. Both default to `SYNC_SOURCE=none` so they start cleanly without Strava/Intervals.icu credentials.
+3. Rebuild and start the stack:
+   ```bash
+   docker compose up -d --build
+   ```
+
+### 2. Configure Open WebUI Access Control & Models
+Open WebUI continues routing all Gemini requests through `http://cycling-mcp:8050/gemini/v1`. To isolate each household member's coach:
+
+1. **Create User Groups:** In **Admin Panel → Users → Groups**, create a group for each user (e.g. `Chris`, `Alex`, and optionally one for yourself).
+2. **Add External MCP Tool Servers:** In **Admin Panel → Settings → External Tools → Add Server (`+`)** (Type: `MCP (Streamable HTTP)`, Auth: `None`):
+   - **Chris's Cycling Coach:** `http://cycling-mcp-chris:8050/mcp` — restrict access to group `Chris`.
+   - **Alex's Fitness Coach:** `http://fitness-mcp-alex:8050/mcp` — restrict access to group `Alex`.
+3. **Create Workspace Model Presets** (Base Model: `gemini-2.5-pro`, **Advanced Params → Function Calling:** `Native`):
+   - **Chris's Model (`Cycling Coach — Chris`):** Attach Chris's MCP server, restrict access to group `Chris`, and use the Cycling Coach system prompt above.
+   - **Alex's Model (`Fitness Coach`):** Attach Alex's MCP server, restrict access to group `Alex`, and use:
+     ```text
+     You are my personal AI fitness and strength/conditioning coach (gym, kickboxing, conditioning, and mobility — not cycling). Whenever I ask for workout advice, session recommendations, training plans, or recovery guidance, ALWAYS call get_training_playbook(), get_current_readiness(), get_recent_workouts(days=14), get_training_plan(), and get_athlete_notes() first. Base heart rate zone guidance on effective_max_hr and never mention cycling FTP or watts unless I specifically ask. Whenever I tell you about a workout I completed, call log_workout() with workout_type, duration_min, rpe (1-10), muscle_groups, exercise/round details, and any soreness. Whenever you create or revise a training plan, call save_training_plan() (or update_training_plan()). Whenever I share schedule constraints, injuries, equipment, or preferences, save them with save_athlete_note().
+     ```
+
+### 3. Enabling Device Tracking Later (Intervals.icu or Strava)
+When Chris or Alex connects a watch, heart-rate strap, or smart trainer via Intervals.icu (or Strava):
+1. Set their credentials and sync source in `.env`, e.g. for Alex:
+   ```env
+   ALEX_SYNC_SOURCE=intervals
+   ALEX_INTERVALS_API_KEY=their_intervals_api_key
+   ```
+   *(Or place `.strava_tokens.json` in `./server/users/alex/` and set `ALEX_SYNC_SOURCE=strava`.)*
+2. Recreate their container:
+   ```bash
+   docker compose up -d fitness-mcp-alex
+   ```
+   Device-tracked activities will sync automatically on startup and daily at `SYNC_CRON_HOUR`, combine with any manually logged workouts in `get_recent_workouts()` and `get_current_readiness()` (using HR/Relative Effort load fallbacks when no power meter is present), and support `linked_activity_id` so lifting notes can enrich a watch-tracked session without double-counting training load.

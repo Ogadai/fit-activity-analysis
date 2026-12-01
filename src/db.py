@@ -239,6 +239,27 @@ def init_db(db_path: Path | None = None) -> None:
         updated_at TEXT NOT NULL,
         FOREIGN KEY (activity_id) REFERENCES activities ("Activity ID") ON DELETE CASCADE
     );
+
+    CREATE TABLE IF NOT EXISTS workout_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        workout_date TEXT NOT NULL,
+        workout_type TEXT NOT NULL DEFAULT 'general',
+        title TEXT NOT NULL,
+        duration_min REAL,
+        rpe REAL,
+        session_load REAL,
+        muscle_groups TEXT,
+        details TEXT,
+        avg_hr INTEGER,
+        max_hr INTEGER,
+        soreness TEXT,
+        linked_activity_id INTEGER,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (linked_activity_id) REFERENCES activities ("Activity ID") ON DELETE SET NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_workout_logs_date
+        ON workout_logs (workout_date DESC, id DESC);
     """
     with contextlib.closing(get_connection(db_path)) as conn:
         conn.executescript(ddl)
@@ -1143,3 +1164,626 @@ def get_existing_timeline_ids(db_path: Path | None = None) -> set[int]:
     with contextlib.closing(get_connection(db_path)) as conn:
         rows = conn.execute("SELECT activity_id FROM activity_timelines").fetchall()
     return {int(row[0]) for row in rows}
+
+
+# =====================================================================
+# FITNESS / NON-CYCLING WORKOUT LOGS & MULTI-SPORT READINESS
+# =====================================================================
+
+_HR_ZONE_LOAD_RATES: tuple[tuple[str, float], ...] = (
+    ("hr_z1_pct", 30.0),
+    ("hr_z2_pct", 50.0),
+    ("hr_z3_pct", 70.0),
+    ("hr_z4_pct", 90.0),
+    ("hr_z5_pct", 115.0),
+)
+
+
+def estimate_rpe_session_load(
+    duration_min: float | None,
+    rpe: float | None = None,
+    avg_hr: int | None = None,
+    max_hr: int | None = None,
+) -> float | None:
+    """
+    Estimate a TSS-equivalent training load for a manually logged workout so manual
+    sessions sit on the same ~0-120/hr scale as Intervals.icu HR/power training load.
+
+    Priority:
+      1. Session RPE + duration: (duration_min / 60) * ((rpe / 10) ** 1.5) * 120
+         (60 min @ RPE 5 -> ~42, RPE 7 -> ~70, RPE 8 -> ~86, RPE 9 -> ~102)
+      2. Average HR + duration (when avg_hr is known and rpe is omitted)
+      3. Moderate default (RPE 5.0) when only duration is provided
+    """
+    if duration_min is None or duration_min <= 0:
+        return None
+    hours = float(duration_min) / 60.0
+
+    if rpe is not None and rpe > 0:
+        clamped_rpe = max(1.0, min(float(rpe), 10.0))
+        return round(hours * ((clamped_rpe / 10.0) ** 1.5) * 120.0, 1)
+
+    if avg_hr is not None and avg_hr > 0:
+        ref_max_hr = float(max_hr if (max_hr and max_hr > 0) else config.DEFAULT_MAX_HR)
+        hr_ratio = float(avg_hr) / ref_max_hr
+        if_hr = max(0.30, min((hr_ratio - 0.45) / 0.45, 1.10))
+        return round(hours * (if_hr ** 2) * 100.0, 1)
+
+    # Default moderate intensity (~RPE 5 -> ~42 load/hr)
+    return round(hours * ((5.0 / 10.0) ** 1.5) * 120.0, 1)
+
+
+def estimate_activity_fitness_load(
+    row: dict[str, Any],
+    effective_max_hr: int | None = None,
+) -> float:
+    """
+    Compute a TSS-equivalent training load for any synced activity (cycling or
+    non-cycling) without altering the cycling-specific `compute_tss()` behavior.
+
+    Priority:
+      1. Existing power `tss`
+      2. Provider load in `Relative Effort` (Intervals.icu `icu_training_load` / Strava suffer score)
+      3. HR-zone weighted load (`hr_z1_pct`..`hr_z5_pct` * duration)
+      4. Average Heart Rate + duration estimate
+      5. Duration-only moderate fallback (~45 load/hr)
+    """
+    tss_val = _clean_value(row.get("tss"), "tss")
+    if tss_val is not None and float(tss_val) > 0:
+        return round(float(tss_val), 1)
+
+    rel_effort = _clean_value(row.get("Relative Effort"), "Relative Effort")
+    if rel_effort is not None and float(rel_effort) > 0:
+        return round(float(rel_effort), 1)
+
+    moving_time = _clean_value(row.get("Moving Time"), "Moving Time")
+    elapsed_time = _clean_value(row.get("Elapsed Time"), "Elapsed Time")
+    duration_sec = moving_time if (moving_time and moving_time > 0) else elapsed_time
+    if not duration_sec or float(duration_sec) <= 0:
+        return 0.0
+    hours = float(duration_sec) / 3600.0
+
+    zone_pct_sum = 0.0
+    weighted_rate = 0.0
+    for col, rate in _HR_ZONE_LOAD_RATES:
+        val = _clean_value(row.get(col), col)
+        if val is not None and float(val) > 0:
+            pct = float(val)
+            zone_pct_sum += pct
+            weighted_rate += (pct / 100.0) * rate
+    if zone_pct_sum >= 20.0:
+        return round(hours * weighted_rate, 1)
+
+    avg_hr = _clean_value(row.get("Average Heart Rate"), "Average Heart Rate")
+    if avg_hr is not None and float(avg_hr) > 0:
+        ref_max_hr = float(
+            effective_max_hr
+            or _clean_value(row.get("effective_max_hr"), "effective_max_hr")
+            or config.DEFAULT_MAX_HR
+        )
+        hr_ratio = float(avg_hr) / ref_max_hr
+        if_hr = max(0.30, min((hr_ratio - 0.45) / 0.45, 1.10))
+        return round(hours * (if_hr ** 2) * 100.0, 1)
+
+    return round(hours * 45.0, 1)
+
+
+def _validate_rpe(value: float | None) -> float | None:
+    if value is None:
+        return None
+    rpe = float(value)
+    if rpe < 1.0 or rpe > 10.0:
+        raise ValueError(f"rpe must be between 1 and 10, got {value!r}")
+    return round(rpe, 1)
+
+
+def _validate_positive_float(value: float | None, field_name: str) -> float | None:
+    if value is None:
+        return None
+    num = float(value)
+    if num <= 0:
+        raise ValueError(f"{field_name} must be positive, got {value!r}")
+    return round(num, 1)
+
+
+def _validate_optional_hr(value: int | None, field_name: str) -> int | None:
+    if value is None:
+        return None
+    hr = int(round(float(value)))
+    if hr < 30 or hr > 240:
+        raise ValueError(f"{field_name} must be between 30 and 240 bpm, got {value!r}")
+    return hr
+
+
+def save_workout_log(
+    title: str,
+    workout_type: str = "general",
+    duration_min: float | None = None,
+    rpe: float | None = None,
+    workout_date: str | None = None,
+    muscle_groups: str | None = None,
+    details: str | None = None,
+    avg_hr: int | None = None,
+    max_hr: int | None = None,
+    soreness: str | None = None,
+    session_load: float | None = None,
+    linked_activity_id: int | None = None,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Store a manually logged fitness workout (gym, kickboxing, cardio, mobility, etc.)."""
+    clean_title = title.strip()
+    if not clean_title:
+        raise ValueError("title cannot be empty.")
+
+    clean_type = (workout_type or "general").strip().lower() or "general"
+    clean_date = _validate_iso_date(workout_date, "workout_date") or date.today().isoformat()
+    clean_duration = _validate_positive_float(duration_min, "duration_min")
+    clean_rpe = _validate_rpe(rpe)
+    clean_avg_hr = _validate_optional_hr(avg_hr, "avg_hr")
+    clean_max_hr = _validate_optional_hr(max_hr, "max_hr")
+    clean_muscles = muscle_groups.strip() if muscle_groups and muscle_groups.strip() else None
+    clean_details = details.strip() if details and details.strip() else None
+    clean_soreness = soreness.strip() if soreness and soreness.strip() else None
+    clean_linked_id = int(linked_activity_id) if linked_activity_id is not None else None
+
+    if session_load is not None:
+        clean_load = _validate_positive_float(session_load, "session_load")
+    else:
+        clean_load = estimate_rpe_session_load(
+            duration_min=clean_duration,
+            rpe=clean_rpe,
+            avg_hr=clean_avg_hr,
+            max_hr=clean_max_hr,
+        )
+
+    now = _utc_now_iso()
+    init_db(db_path)
+    with contextlib.closing(get_connection(db_path)) as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO workout_logs (
+                workout_date, workout_type, title, duration_min, rpe, session_load,
+                muscle_groups, details, avg_hr, max_hr, soreness, linked_activity_id,
+                created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                clean_date,
+                clean_type,
+                clean_title,
+                clean_duration,
+                clean_rpe,
+                clean_load,
+                clean_muscles,
+                clean_details,
+                clean_avg_hr,
+                clean_max_hr,
+                clean_soreness,
+                clean_linked_id,
+                now,
+                now,
+            ),
+        )
+        log_id = cursor.lastrowid
+        conn.commit()
+        row = conn.execute("SELECT * FROM workout_logs WHERE id = ?", (log_id,)).fetchone()
+    return dict(row)
+
+
+def get_workout_log_by_id(log_id: int, db_path: Path | None = None) -> dict[str, Any] | None:
+    """Return a single manual workout log by ID, or None if not found."""
+    init_db(db_path)
+    with contextlib.closing(get_connection(db_path)) as conn:
+        row = conn.execute("SELECT * FROM workout_logs WHERE id = ?", (int(log_id),)).fetchone()
+    return dict(row) if row is not None else None
+
+
+def get_workout_logs(
+    days: int | None = None,
+    start_date: str | None = None,
+    workout_type: str | None = None,
+    limit: int = 50,
+    db_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """List manually logged workouts ordered newest-first."""
+    init_db(db_path)
+    clamped_limit = max(1, min(int(limit), 200))
+    clauses: list[str] = []
+    params: list[Any] = []
+
+    if start_date is not None:
+        clean_start = _validate_iso_date(start_date, "start_date")
+        if clean_start:
+            clauses.append("workout_date >= ?")
+            params.append(clean_start)
+    elif days is not None:
+        clamped_days = max(1, min(int(days), 365))
+        cutoff = (date.today() - timedelta(days=clamped_days)).isoformat()
+        clauses.append("workout_date >= ?")
+        params.append(cutoff)
+
+    if workout_type is not None and workout_type.strip():
+        clauses.append("workout_type = ?")
+        params.append(workout_type.strip().lower())
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(clamped_limit)
+
+    with contextlib.closing(get_connection(db_path)) as conn:
+        rows = conn.execute(
+            f"""
+            SELECT *
+            FROM workout_logs
+            {where_sql}
+            ORDER BY workout_date DESC, id DESC
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def update_workout_log(
+    log_id: int,
+    title: str | None = None,
+    workout_type: str | None = None,
+    duration_min: float | None = None,
+    rpe: float | None = None,
+    workout_date: str | None = None,
+    muscle_groups: str | None = None,
+    details: str | None = None,
+    avg_hr: int | None = None,
+    max_hr: int | None = None,
+    soreness: str | None = None,
+    session_load: float | None = None,
+    linked_activity_id: int | None = None,
+    recalculate_load: bool = True,
+    db_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Update an existing manual workout log by ID."""
+    init_db(db_path)
+    with contextlib.closing(get_connection(db_path)) as conn:
+        existing_row = conn.execute(
+            "SELECT * FROM workout_logs WHERE id = ?", (int(log_id),)
+        ).fetchone()
+        if existing_row is None:
+            return None
+        existing = dict(existing_row)
+
+        updates: list[str] = []
+        params: list[Any] = []
+        load_inputs_changed = False
+
+        if title is not None:
+            clean_title = title.strip()
+            if not clean_title:
+                raise ValueError("title cannot be empty.")
+            updates.append("title = ?")
+            params.append(clean_title)
+
+        if workout_type is not None:
+            clean_type = workout_type.strip().lower()
+            if not clean_type:
+                raise ValueError("workout_type cannot be empty.")
+            updates.append("workout_type = ?")
+            params.append(clean_type)
+
+        new_duration = existing["duration_min"]
+        if duration_min is not None:
+            new_duration = _validate_positive_float(duration_min, "duration_min")
+            updates.append("duration_min = ?")
+            params.append(new_duration)
+            load_inputs_changed = True
+
+        new_rpe = existing["rpe"]
+        if rpe is not None:
+            new_rpe = _validate_rpe(rpe)
+            updates.append("rpe = ?")
+            params.append(new_rpe)
+            load_inputs_changed = True
+
+        if workout_date is not None:
+            clean_date = _validate_iso_date(workout_date, "workout_date")
+            if clean_date is None:
+                raise ValueError("workout_date cannot be empty.")
+            updates.append("workout_date = ?")
+            params.append(clean_date)
+
+        if muscle_groups is not None:
+            updates.append("muscle_groups = ?")
+            params.append(muscle_groups.strip() or None)
+
+        if details is not None:
+            updates.append("details = ?")
+            params.append(details.strip() or None)
+
+        new_avg_hr = existing["avg_hr"]
+        if avg_hr is not None:
+            new_avg_hr = _validate_optional_hr(avg_hr, "avg_hr")
+            updates.append("avg_hr = ?")
+            params.append(new_avg_hr)
+            load_inputs_changed = True
+
+        new_max_hr = existing["max_hr"]
+        if max_hr is not None:
+            new_max_hr = _validate_optional_hr(max_hr, "max_hr")
+            updates.append("max_hr = ?")
+            params.append(new_max_hr)
+
+        if soreness is not None:
+            updates.append("soreness = ?")
+            params.append(soreness.strip() or None)
+
+        if linked_activity_id is not None:
+            updates.append("linked_activity_id = ?")
+            params.append(int(linked_activity_id))
+
+        if session_load is not None:
+            updates.append("session_load = ?")
+            params.append(_validate_positive_float(session_load, "session_load"))
+        elif recalculate_load and load_inputs_changed:
+            recomputed = estimate_rpe_session_load(
+                duration_min=new_duration,
+                rpe=new_rpe,
+                avg_hr=new_avg_hr,
+                max_hr=new_max_hr,
+            )
+            updates.append("session_load = ?")
+            params.append(recomputed)
+
+        if updates:
+            updates.append("updated_at = ?")
+            params.append(_utc_now_iso())
+            params.append(int(log_id))
+            conn.execute(
+                f"UPDATE workout_logs SET {', '.join(updates)} WHERE id = ?",
+                params,
+            )
+            conn.commit()
+
+        row = conn.execute("SELECT * FROM workout_logs WHERE id = ?", (int(log_id),)).fetchone()
+    return dict(row) if row is not None else None
+
+
+def delete_workout_log(log_id: int, db_path: Path | None = None) -> bool:
+    """Delete a manual workout log by ID. Returns True if a row was removed."""
+    init_db(db_path)
+    with contextlib.closing(get_connection(db_path)) as conn:
+        before = conn.total_changes
+        conn.execute("DELETE FROM workout_logs WHERE id = ?", (int(log_id),))
+        conn.commit()
+        return (conn.total_changes - before) > 0
+
+
+def compute_fitness_readiness(
+    db_path: Path | None = None,
+    as_of_date: str | None = None,
+) -> dict[str, Any]:
+    """
+    Compute general-fitness training load (CTL/ATL/TSB), rolling 365-day effective
+    Max HR, and 7d/28d session mix across BOTH synced device activities (using
+    power/HR/Relative Effort load fallbacks) and manually logged workouts.
+
+    Manual workout logs that set `linked_activity_id` matching a synced activity
+    are not double-counted in daily training load or session totals.
+    """
+    init_db(db_path)
+    end_dt = date.fromisoformat(as_of_date) if as_of_date else date.today()
+
+    with contextlib.closing(get_connection(db_path)) as conn:
+        activity_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT
+                    "Activity ID",
+                    "Activity Name",
+                    "Activity Type",
+                    activity_date_iso,
+                    "Moving Time",
+                    "Elapsed Time",
+                    "Average Heart Rate",
+                    "Max Heart Rate",
+                    "Relative Effort",
+                    tss,
+                    effective_max_hr,
+                    hr_z1_pct,
+                    hr_z2_pct,
+                    hr_z3_pct,
+                    hr_z4_pct,
+                    hr_z5_pct
+                FROM activities
+                WHERE activity_date_iso IS NOT NULL
+                ORDER BY activity_date_iso ASC, "Activity ID" ASC
+                """
+            ).fetchall()
+        ]
+        log_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT *
+                FROM workout_logs
+                WHERE workout_date IS NOT NULL
+                ORDER BY workout_date ASC, id ASC
+                """
+            ).fetchall()
+        ]
+
+    synced_ids = {int(r["Activity ID"]) for r in activity_rows if r.get("Activity ID") is not None}
+
+    # Resolve 365-day rolling effective_max_hr from synced activities and manual logs
+    window_365_start = end_dt - timedelta(days=364)
+    hr_candidates: list[float] = []
+    for r in activity_rows:
+        try:
+            d = date.fromisoformat(str(r["activity_date_iso"]))
+        except ValueError:
+            continue
+        if window_365_start <= d <= end_dt:
+            for key in ("Max Heart Rate", "effective_max_hr"):
+                val = _clean_value(r.get(key), key)
+                if val is not None and 135 <= float(val) <= 220:
+                    hr_candidates.append(float(val))
+    for log in log_rows:
+        try:
+            d = date.fromisoformat(str(log["workout_date"]))
+        except ValueError:
+            continue
+        if window_365_start <= d <= end_dt and log.get("max_hr") is not None:
+            val = float(log["max_hr"])
+            if 135 <= val <= 220:
+                hr_candidates.append(val)
+
+    effective_max_hr = int(round(max(hr_candidates))) if hr_candidates else config.DEFAULT_MAX_HR
+
+    # Build unified session list for load + 7d/28d summaries
+    sessions: list[dict[str, Any]] = []
+    for r in activity_rows:
+        try:
+            d = date.fromisoformat(str(r["activity_date_iso"]))
+        except ValueError:
+            continue
+        moving = _clean_value(r.get("Moving Time"), "Moving Time")
+        elapsed = _clean_value(r.get("Elapsed Time"), "Elapsed Time")
+        dur_sec = moving if (moving and moving > 0) else (elapsed or 0.0)
+        load_val = estimate_activity_fitness_load(r, effective_max_hr=effective_max_hr)
+        act_type = (r.get("Activity Type") or "activity").strip().lower() or "activity"
+        sessions.append(
+            {
+                "date": d,
+                "source": "device",
+                "type": act_type,
+                "duration_min": round(float(dur_sec) / 60.0, 1) if dur_sec else 0.0,
+                "load": load_val,
+                "rpe": None,
+                "hr_zones": {
+                    col: float(r[col])
+                    for col, _ in _HR_ZONE_LOAD_RATES
+                    if r.get(col) is not None and not (isinstance(r[col], float) and math.isnan(r[col]))
+                },
+            }
+        )
+
+    for log in log_rows:
+        try:
+            d = date.fromisoformat(str(log["workout_date"]))
+        except ValueError:
+            continue
+        linked_id = log.get("linked_activity_id")
+        if linked_id is not None and int(linked_id) in synced_ids:
+            # Already accounted for by the linked device activity
+            continue
+        dur_min = float(log["duration_min"]) if log.get("duration_min") else 0.0
+        load_val = log.get("session_load")
+        if load_val is None:
+            load_val = (
+                estimate_rpe_session_load(
+                    duration_min=dur_min if dur_min > 0 else None,
+                    rpe=log.get("rpe"),
+                    avg_hr=log.get("avg_hr"),
+                    max_hr=log.get("max_hr") or effective_max_hr,
+                )
+                or 0.0
+            )
+        sessions.append(
+            {
+                "date": d,
+                "source": "manual",
+                "type": (log.get("workout_type") or "general").strip().lower() or "general",
+                "duration_min": round(dur_min, 1),
+                "load": round(float(load_val), 1),
+                "rpe": float(log["rpe"]) if log.get("rpe") is not None else None,
+                "hr_zones": {},
+            }
+        )
+
+    def _summarize_window(days_back: int) -> dict[str, Any]:
+        win_start = end_dt - timedelta(days=days_back - 1)
+        win_sessions = [s for s in sessions if win_start <= s["date"] <= end_dt]
+        by_type: dict[str, dict[str, Any]] = {}
+        rpes: list[float] = []
+        zone_acc: dict[str, list[float]] = {col: [] for col, _ in _HR_ZONE_LOAD_RATES}
+        for s in win_sessions:
+            t = s["type"]
+            bucket = by_type.setdefault(t, {"sessions": 0, "minutes": 0.0, "load": 0.0})
+            bucket["sessions"] += 1
+            bucket["minutes"] = round(bucket["minutes"] + s["duration_min"], 1)
+            bucket["load"] = round(bucket["load"] + s["load"], 1)
+            if s["rpe"] is not None:
+                rpes.append(s["rpe"])
+            for col, val in s["hr_zones"].items():
+                zone_acc[col].append(val)
+
+        avg_hr_zones = {
+            col: round(sum(vals) / len(vals), 1)
+            for col, vals in zone_acc.items()
+            if vals
+        }
+        return {
+            "session_count": len(win_sessions),
+            "total_minutes": round(sum(s["duration_min"] for s in win_sessions), 1),
+            "total_load": round(sum(s["load"] for s in win_sessions), 1),
+            "avg_rpe": round(sum(rpes) / len(rpes), 1) if rpes else None,
+            "by_type": by_type,
+            "avg_hr_zones_pct": avg_hr_zones or None,
+        }
+
+    if not sessions:
+        return {
+            "as_of_date": end_dt.isoformat(),
+            "ctl": 0.0,
+            "atl": 0.0,
+            "tsb": 0.0,
+            "effective_max_hr": effective_max_hr,
+            "default_max_hr": config.DEFAULT_MAX_HR,
+            "total_synced_activities": len(activity_rows),
+            "total_logged_workouts": len(log_rows),
+            "last_7d_summary": _summarize_window(7),
+            "last_28d_summary": _summarize_window(28),
+            "history": [],
+        }
+
+    daily_load: dict[date, float] = {}
+    for s in sessions:
+        daily_load[s["date"]] = daily_load.get(s["date"], 0.0) + s["load"]
+
+    start_dt = min(daily_load.keys())
+    if end_dt < start_dt:
+        end_dt = start_dt
+
+    ctl = 0.0
+    atl = 0.0
+    history: list[dict[str, Any]] = []
+    current_dt = start_dt
+    while current_dt <= end_dt:
+        day_load = float(daily_load.get(current_dt, 0.0))
+        ctl = ctl + (day_load - ctl) / 42.0
+        atl = atl + (day_load - atl) / 7.0
+        tsb = ctl - atl
+        history.append(
+            {
+                "date": current_dt.isoformat(),
+                "load": round(day_load, 1),
+                "ctl": round(ctl, 1),
+                "atl": round(atl, 1),
+                "tsb": round(tsb, 1),
+            }
+        )
+        current_dt += timedelta(days=1)
+
+    latest = history[-1]
+    return {
+        "as_of_date": end_dt.isoformat(),
+        "ctl": latest["ctl"],
+        "atl": latest["atl"],
+        "tsb": latest["tsb"],
+        "effective_max_hr": effective_max_hr,
+        "default_max_hr": config.DEFAULT_MAX_HR,
+        "total_synced_activities": len(activity_rows),
+        "total_logged_workouts": len(log_rows),
+        "last_7d_summary": _summarize_window(7),
+        "last_28d_summary": _summarize_window(28),
+        "history": history,
+    }

@@ -1,6 +1,7 @@
 services:
   cycling-mcp:
     build: .
+    image: cycling-coach:local
     container_name: cycling-mcp
     restart: unless-stopped
     ports:
@@ -21,6 +22,50 @@ services:
       - STRAVA_REFRESH_TOKEN=${STRAVA_REFRESH_TOKEN:-}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - GEMINI_OPENAI_BASE_URL=${GEMINI_OPENAI_BASE_URL:-https://generativelanguage.googleapis.com/v1beta/openai}
+    networks:
+      - coach_net
+
+  cycling-mcp-chris:
+    build: .
+    image: cycling-coach:local
+    container_name: cycling-mcp-chris
+    restart: unless-stopped
+    volumes:
+      - ./server/users/chris:/app/server
+    environment:
+      - DATA_DIR=/app/server
+      - MCP_PORT=8050
+      - FTP=${CHRIS_FTP:-105}
+      - MAX_HR=${CHRIS_MAX_HR:-205}
+      - SYNC_CRON_HOUR=${CHRIS_SYNC_CRON_HOUR:-2}
+      - SYNC_SOURCE=${CHRIS_SYNC_SOURCE:-none}
+      - INTERVALS_API_KEY=${CHRIS_INTERVALS_API_KEY:-}
+      - INTERVALS_ATHLETE_ID=${CHRIS_INTERVALS_ATHLETE_ID:-0}
+      - STRAVA_CLIENT_ID=${CHRIS_STRAVA_CLIENT_ID:-}
+      - STRAVA_CLIENT_SECRET=${CHRIS_STRAVA_CLIENT_SECRET:-}
+      - STRAVA_REFRESH_TOKEN=${CHRIS_STRAVA_REFRESH_TOKEN:-}
+    networks:
+      - coach_net
+
+  fitness-mcp-alex:
+    build: .
+    image: cycling-coach:local
+    container_name: fitness-mcp-alex
+    command: ["python", "-m", "src.mcp_server_fitness"]
+    restart: unless-stopped
+    volumes:
+      - ./server/users/alex:/app/server
+    environment:
+      - DATA_DIR=/app/server
+      - MCP_PORT=8050
+      - MAX_HR=${ALEX_MAX_HR:-202}
+      - SYNC_CRON_HOUR=${ALEX_SYNC_CRON_HOUR:-2}
+      - SYNC_SOURCE=${ALEX_SYNC_SOURCE:-none}
+      - INTERVALS_API_KEY=${ALEX_INTERVALS_API_KEY:-}
+      - INTERVALS_ATHLETE_ID=${ALEX_INTERVALS_ATHLETE_ID:-0}
+      - STRAVA_CLIENT_ID=${ALEX_STRAVA_CLIENT_ID:-}
+      - STRAVA_CLIENT_SECRET=${ALEX_STRAVA_CLIENT_SECRET:-}
+      - STRAVA_REFRESH_TOKEN=${ALEX_STRAVA_REFRESH_TOKEN:-}
     networks:
       - coach_net
 
@@ -52,6 +97,8 @@ services:
     depends_on:
       - ts-cycling-coach
       - cycling-mcp
+      - cycling-mcp-chris
+      - fitness-mcp-alex
     restart: unless-stopped
     environment:
       - PORT=80

@@ -49,14 +49,19 @@ def _has_strava_config() -> bool:
 
 def resolve_sync_source(explicit_source: str | None = None) -> str:
     """Resolve active sync source ('intervals', 'strava', or 'none')."""
-    candidate = (explicit_source or config.SYNC_SOURCE or "auto").strip().lower()
-    if candidate in {"intervals", "strava", "none"}:
-        return candidate
+    explicit = (explicit_source or "").strip().lower()
+    if explicit in {"intervals", "strava", "none"}:
+        return explicit
+
+    configured = (config.SYNC_SOURCE or "auto").strip().lower()
+    if configured in {"intervals", "strava", "none"}:
+        return configured
+
     if _has_intervals_config():
         return "intervals"
     if _has_strava_config():
         return "strava"
-    return "intervals"
+    return "none"
 
 
 def run_sync(
