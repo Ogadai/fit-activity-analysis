@@ -284,7 +284,7 @@ Because the Zwift PC may be asleep when a workout is generated, workouts are sta
    - **Wake from sleep** (Event ID 1 from `Microsoft-Windows-Power-Troubleshooter`, with a 15-second delay for Wi-Fi/Ethernet reconnect + built-in retries)
    - **User logon** (+15s delay)
    - **Every 15 minutes** while awake
-4. It compares SHA-256 hashes and copies new/updated `.zwo` files into:
-   - `Documents\Zwift\Workouts\140254\` (`andy`)
-   - `Documents\Zwift\Workouts\6189916\` (`chris`)
+4. It compares SHA-256 hashes and copies new/updated `.zwo` files into your local Zwift workouts folder (auto-detecting `%LOCALAPPDATA%\Zwift\Workouts\` on modern Zwift, falling back to `Documents\Zwift\Workouts\`):
+   - `<ZwiftWorkouts>\140254\` (`andy`)
+   - `<ZwiftWorkouts>\6189916\` (`chris`)
    Logs are written to `%LOCALAPPDATA%\ZwiftWorkoutSync\sync.log`.

@@ -29,8 +29,9 @@ param(
     # Alternative: UNC/NAS/local staging directory containing <rider>\*.zwo subfolders
     [string]$SourceDir = "",
 
-    # Local Zwift Workouts root (defaults to current user's Documents\Zwift\Workouts)
-    [string]$ZwiftWorkoutsRoot = (Join-Path ([Environment]::GetFolderPath("MyDocuments")) "Zwift\Workouts"),
+    # Local Zwift Workouts root (auto-detects AppData\Local\Zwift\Workouts on modern Zwift,
+    # falling back to Documents\Zwift\Workouts)
+    [string]$ZwiftWorkoutsRoot = "",
 
     # Rider folder -> Zwift numeric user ID mapping
     [hashtable]$RiderMap = @{
@@ -63,6 +64,15 @@ function Get-FileSha256 {
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { return "" }
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+if ([string]::IsNullOrWhiteSpace($ZwiftWorkoutsRoot)) {
+    $localAppZwift = Join-Path $env:LOCALAPPDATA "Zwift\Workouts"
+    if (Test-Path -LiteralPath $localAppZwift) {
+        $ZwiftWorkoutsRoot = $localAppZwift
+    } else {
+        $ZwiftWorkoutsRoot = Join-Path ([Environment]::GetFolderPath("MyDocuments")) "Zwift\Workouts"
+    }
 }
 
 if ([string]::IsNullOrWhiteSpace($ServerUrl) -and [string]::IsNullOrWhiteSpace($SourceDir)) {
