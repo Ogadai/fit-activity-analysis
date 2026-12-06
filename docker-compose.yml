@@ -8,8 +8,12 @@ services:
       - "8050:8050"
     volumes:
       - ./server:/app/server
+      - ${ZWIFT_WORKOUTS_HOST_DIR:-./server/zwift_workouts}:/app/workouts
     environment:
       - DATA_DIR=/app/server
+      - RIDER_NAME=${RIDER_NAME:-andy}
+      - ZWIFT_WORKOUTS_DIR=/app/workouts
+      - WORKOUT_SYNC_TOKEN=${WORKOUT_SYNC_TOKEN:-}
       - MCP_PORT=${MCP_PORT:-8050}
       - FTP=${FTP:-250}
       - MAX_HR=${MAX_HR:-185}
@@ -32,8 +36,12 @@ services:
     restart: unless-stopped
     volumes:
       - ./server/users/chris:/app/server
+      - ${ZWIFT_WORKOUTS_HOST_DIR:-./server/zwift_workouts}:/app/workouts
     environment:
       - DATA_DIR=/app/server
+      - RIDER_NAME=chris
+      - ZWIFT_WORKOUTS_DIR=/app/workouts
+      - WORKOUT_SYNC_TOKEN=${WORKOUT_SYNC_TOKEN:-}
       - MCP_PORT=8050
       - FTP=${CHRIS_FTP:-105}
       - MAX_HR=${CHRIS_MAX_HR:-205}

@@ -133,8 +133,9 @@ http://localhost:8050/sse
 ```
 
 Available MCP tools and resources:
-- **Tools:** `get_training_playbook`, `get_current_readiness`, `get_recent_activities`, `sync_activities_now`, `sync_intervals_now`, `sync_strava_now`, `query_training_database`, `save_training_plan`, `get_training_plan`, `update_training_plan`, `save_athlete_note`, `get_athlete_notes`, `update_athlete_note`
-- **Resources:** `coach://playbook`, `coach://status-summary`, `coach://training-plan`, `coach://athlete-notes`
+- **Tools:** `get_training_playbook`, `get_current_readiness`, `get_recent_activities`, `get_activity_timeline`, `sync_activities_now`, `sync_intervals_now`, `sync_strava_now`, `query_training_database`, `save_training_plan`, `get_training_plan`, `update_training_plan`, `save_athlete_note`, `get_athlete_notes`, `update_athlete_note`, `get_zwift_workout_guide`, `save_zwift_workout`, `list_zwift_workouts`
+- **Resources:** `coach://playbook`, `coach://status-summary`, `coach://training-plan`, `coach://athlete-notes`, `coach://zwift-zwo-guide`
+- **Prompts:** `daily_coaching_check`, `create_zwift_workout`
 
 ---
 
@@ -199,7 +200,7 @@ Available MCP tools and resources:
    - **Advanced Params → Function Calling:** `Native` *(required for multi-step tool chains like reading readiness and then calling `save_training_plan()`)*
    - **System Prompt:**
      ```text
-     You are my personal AI cycling coach. Whenever I ask for cycling or Zwift training advice, session recommendations, training plans, or recovery guidance, ALWAYS call get_training_playbook(), get_current_readiness(), get_recent_activities(days=10), get_training_plan(), and get_athlete_notes() first. Base all target wattages on my rolling effective_ftp and heart rate caps on effective_max_hr. Whenever you create or revise a training plan, call save_training_plan() (or update_training_plan()) to store it in the database. Whenever I share schedule constraints, injuries, or preferences, save them with save_athlete_note().
+     You are my personal AI cycling coach. Whenever I ask for cycling or Zwift training advice, session recommendations, training plans, or recovery guidance, ALWAYS call get_training_playbook(), get_current_readiness(), get_recent_activities(days=10), get_training_plan(), and get_athlete_notes() first. Base all target wattages on my rolling effective_ftp and heart rate caps on effective_max_hr. Whenever you create or revise a training plan, call save_training_plan() (or update_training_plan()) to store it in the database. Whenever I share schedule constraints, injuries, or preferences, save them with save_athlete_note(). Whenever I ask you to create or save a Zwift workout file (.zwo), call get_zwift_workout_guide() first, design a fun and engaging workout with well-timed <textevent> in-ride messages that explain the purpose/benefits and entertain and motivate the rider, and save it with save_zwift_workout(filename, zwo_xml). If save_zwift_workout() reports validation errors, fix them and retry until saved.
      ```
    Save the model and select **Cycling Coach** for mobile and desktop coaching chats.
 
@@ -252,3 +253,38 @@ When Chris or Alex connects a watch, heart-rate strap, or smart trainer via Inte
    docker compose up -d fitness-mcp-alex
    ```
    Device-tracked activities will sync automatically on startup and daily at `SYNC_CRON_HOUR`, combine with any manually logged workouts in `get_recent_workouts()` and `get_current_readiness()` (using HR/Relative Effort load fallbacks when no power meter is present), and support `linked_activity_id` so lifting notes can enrich a watch-tracked session without double-counting training load.
+
+---
+
+## Zwift Custom Workouts (`.zwo`) & Auto-Sync to Zwift PC
+
+Both `cycling-mcp` (`RIDER_NAME=andy`) and `cycling-mcp-chris` (`RIDER_NAME=chris`) mount `./server/zwift_workouts:/app/workouts` and expose:
+- **MCP Tool `get_zwift_workout_guide()`** (and resource `coach://zwift-zwo-guide`): Condensed `.zwo` XML reference.
+- **MCP Tool `save_zwift_workout(filename, zwo_xml)`**: Strictly validates the XML against the Zwift schema (returning detailed errors for the AI to fix and retry if invalid), computes estimated IF/TSS/NP, and saves the file to `./server/zwift_workouts/<rider>/<filename>.zwo`.
+- **MCP Tool `list_zwift_workouts()`**: Lists staged `.zwo` files for the rider.
+- **MCP Prompt `create_zwift_workout`**: Encourages varied, engaging sessions with educational and motivating `<textevent>` cues.
+- **HTTP Sync Endpoints on `cycling-mcp` (port `8050`)**:
+  - `GET /workouts/{rider}` — JSON manifest with `filename`, `sha256`, `size_bytes`, `modified_at`
+  - `GET /workouts/{rider}/{filename}` — Raw `.zwo` XML download
+  - Optional auth: set `WORKOUT_SYNC_TOKEN` in `.env` to require `Authorization: Bearer <token>`.
+
+### Syncing to the Windows Zwift PC (Handles Sleep/Wake)
+Because the Zwift PC may be asleep when a workout is generated, workouts are staged on the always-on Debian server and pulled by the Windows Zwift PC using `scripts/sync-zwift-workouts.ps1`.
+
+1. Copy `scripts/sync-zwift-workouts.ps1` and `scripts/install-zwift-sync-task.ps1` onto the Zwift PC (e.g. `C:\ZwiftSync\`).
+2. Run the Task Scheduler installer in PowerShell on the Zwift PC:
+   ```powershell
+   # Recommended: Pull over HTTP from cycling-mcp (no Samba/NAS required, works over LAN or Tailscale)
+   .\install-zwift-sync-task.ps1 -ServerUrl "http://<debian-server-ip>:8050"
+
+   # Alternative: Pull from a Samba share or NAS folder (set ZWIFT_WORKOUTS_HOST_DIR in .env to that mount)
+   .\install-zwift-sync-task.ps1 -SourceDir "\\debian-server\zwift_workouts"
+   ```
+3. The scheduled task (`SyncZwiftWorkouts`) runs automatically on:
+   - **Wake from sleep** (Event ID 1 from `Microsoft-Windows-Power-Troubleshooter`, with a 15-second delay for Wi-Fi/Ethernet reconnect + built-in retries)
+   - **User logon** (+15s delay)
+   - **Every 15 minutes** while awake
+4. It compares SHA-256 hashes and copies new/updated `.zwo` files into:
+   - `Documents\Zwift\Workouts\140254\` (`andy`)
+   - `Documents\Zwift\Workouts\6189916\` (`chris`)
+   Logs are written to `%LOCALAPPDATA%\ZwiftWorkoutSync\sync.log`.

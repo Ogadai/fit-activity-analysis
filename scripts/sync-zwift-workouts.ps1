@@ -1,0 +1,205 @@
+<#
+.SYNOPSIS
+    Syncs staged Zwift (.zwo) workout files from the Cycling Coach server (or a
+    shared/NAS folder) into the local Windows Zwift custom workouts folders.
+
+.DESCRIPTION
+    Supports two source modes:
+      1. HTTP mode (recommended — zero Samba/NAS setup, works over LAN & Tailscale):
+         .\sync-zwift-workouts.ps1 -ServerUrl "http://192.168.1.250:8050"
+      2. SMB/NAS/Folder mode:
+         .\sync-zwift-workouts.ps1 -SourceDir "\\debian-server\zwift_workouts"
+
+    Maps each rider folder to their Zwift user ID under Documents\Zwift\Workouts\:
+      - andy  -> 140254
+      - chris -> 6189916
+
+    Compares SHA-256 hashes so only new or modified .zwo files are downloaded/copied.
+    Retries automatically for a short window in case the PC just woke from sleep and
+    networking is still reconnecting.
+#>
+[CmdletBinding()]
+param(
+    # Base URL of the cycling-mcp server (e.g. http://<debian-host-ip>:8050)
+    [string]$ServerUrl = "",
+
+    # Optional bearer token if WORKOUT_SYNC_TOKEN is set on the server
+    [string]$Token = "",
+
+    # Alternative: UNC/NAS/local staging directory containing <rider>\*.zwo subfolders
+    [string]$SourceDir = "",
+
+    # Local Zwift Workouts root (defaults to current user's Documents\Zwift\Workouts)
+    [string]$ZwiftWorkoutsRoot = (Join-Path ([Environment]::GetFolderPath("MyDocuments")) "Zwift\Workouts"),
+
+    # Rider folder -> Zwift numeric user ID mapping
+    [hashtable]$RiderMap = @{
+        "andy"  = "140254"
+        "chris" = "6189916"
+    },
+
+    # Retry settings to handle network reconnect delay right after waking from sleep
+    [int]$MaxRetries = 4,
+    [int]$RetryDelaySeconds = 10
+)
+
+$ErrorActionPreference = "Stop"
+
+$logDir = Join-Path $env:LOCALAPPDATA "ZwiftWorkoutSync"
+if (-not (Test-Path $logDir)) {
+    New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+}
+$logFile = Join-Path $logDir "sync.log"
+
+function Write-Log {
+    param([string]$Message, [string]$Level = "INFO")
+    $stamp = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+    $line = "[$stamp] [$Level] $Message"
+    Add-Content -Path $logFile -Value $line -Encoding UTF8
+    Write-Output $line
+}
+
+function Get-FileSha256 {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return "" }
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+if ([string]::IsNullOrWhiteSpace($ServerUrl) -and [string]::IsNullOrWhiteSpace($SourceDir)) {
+    Write-Log "Provide either -ServerUrl (e.g. http://192.168.1.250:8050) or -SourceDir (e.g. \\server\zwift_workouts)." "ERROR"
+    exit 1
+}
+
+$totalCopied = 0
+$totalSkipped = 0
+$totalErrors = 0
+
+if (-not [string]::IsNullOrWhiteSpace($ServerUrl)) {
+    $baseUrl = $ServerUrl.TrimEnd("/")
+    $headers = @{}
+    if (-not [string]::IsNullOrWhiteSpace($Token)) {
+        $headers["Authorization"] = "Bearer $Token"
+    }
+
+    foreach ($rider in $RiderMap.Keys) {
+        $zwiftId = $RiderMap[$rider]
+        $destDir = Join-Path $ZwiftWorkoutsRoot $zwiftId
+        if (-not (Test-Path -LiteralPath $destDir)) {
+            New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+        }
+
+        $manifestUrl = "$baseUrl/workouts/$rider"
+        $manifest = $null
+        for ($attempt = 1; $attempt -le $MaxRetries; $attempt++) {
+            try {
+                $manifest = Invoke-RestMethod -Uri $manifestUrl -Headers $headers -TimeoutSec 15 -Method Get
+                break
+            } catch {
+                if ($attempt -lt $MaxRetries) {
+                    Write-Log "Waiting for $manifestUrl (attempt $attempt/$MaxRetries): $($_.Exception.Message)" "WARN"
+                    Start-Sleep -Seconds $RetryDelaySeconds
+                } else {
+                    Write-Log "Failed to fetch manifest for '$rider' from $manifestUrl : $($_.Exception.Message)" "ERROR"
+                    $totalErrors++
+                }
+            }
+        }
+
+        if ($null -eq $manifest -or $null -eq $manifest.workouts) {
+            continue
+        }
+
+        foreach ($item in $manifest.workouts) {
+            $fileName = [string]$item.filename
+            $remoteHash = ([string]$item.sha256).ToLowerInvariant()
+            $destPath = Join-Path $destDir $fileName
+            $localHash = Get-FileSha256 -Path $destPath
+
+            if ($localHash -eq $remoteHash -and -not [string]::IsNullOrWhiteSpace($remoteHash)) {
+                $totalSkipped++
+                continue
+            }
+
+            $fileUrl = "$baseUrl/workouts/$rider/$([Uri]::EscapeDataString($fileName))"
+            try {
+                $tmpPath = "$destPath.tmp"
+                Invoke-WebRequest -Uri $fileUrl -Headers $headers -OutFile $tmpPath -TimeoutSec 20 -UseBasicParsing
+                Move-Item -LiteralPath $tmpPath -Destination $destPath -Force
+                Write-Log "Synced '$rider/$fileName' -> '$destPath'"
+                $totalCopied++
+            } catch {
+                if (Test-Path -LiteralPath "$destPath.tmp") {
+                    Remove-Item -LiteralPath "$destPath.tmp" -Force -ErrorAction SilentlyContinue
+                }
+                Write-Log "Failed downloading '$fileUrl': $($_.Exception.Message)" "ERROR"
+                $totalErrors++
+            }
+        }
+    }
+} else {
+    # SMB / NAS / local folder mode
+    $sourceReady = $false
+    for ($attempt = 1; $attempt -le $MaxRetries; $attempt++) {
+        if (Test-Path -LiteralPath $SourceDir) {
+            $sourceReady = $true
+            break
+        }
+        if ($attempt -lt $MaxRetries) {
+            Write-Log "Waiting for source folder '$SourceDir' (attempt $attempt/$MaxRetries)..." "WARN"
+            Start-Sleep -Seconds $RetryDelaySeconds
+        }
+    }
+
+    if (-not $sourceReady) {
+        Write-Log "Source directory '$SourceDir' is not reachable." "ERROR"
+        exit 1
+    }
+
+    foreach ($rider in $RiderMap.Keys) {
+        $zwiftId = $RiderMap[$rider]
+        $riderSource = Join-Path $SourceDir $rider
+        if (-not (Test-Path -LiteralPath $riderSource)) {
+            continue
+        }
+
+        $destDir = Join-Path $ZwiftWorkoutsRoot $zwiftId
+        if (-not (Test-Path -LiteralPath $destDir)) {
+            New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+        }
+
+        $files = Get-ChildItem -LiteralPath $riderSource -Filter "*.zwo" -File -ErrorAction SilentlyContinue
+        foreach ($file in $files) {
+            $destPath = Join-Path $destDir $file.Name
+            $srcHash = Get-FileSha256 -Path $file.FullName
+            $dstHash = Get-FileSha256 -Path $destPath
+
+            if ($srcHash -eq $dstHash) {
+                $totalSkipped++
+                continue
+            }
+
+            try {
+                Copy-Item -LiteralPath $file.FullName -Destination $destPath -Force
+                Write-Log "Copied '$rider/$($file.Name)' -> '$destPath'"
+                $totalCopied++
+            } catch {
+                Write-Log "Failed copying '$($file.FullName)': $($_.Exception.Message)" "ERROR"
+                $totalErrors++
+            }
+        }
+    }
+}
+
+Write-Log "Sync complete: $totalCopied updated, $totalSkipped unchanged, $totalErrors errors."
+
+# Keep log file under 500 lines
+try {
+    $lines = Get-Content -LiteralPath $logFile -ErrorAction SilentlyContinue
+    if ($lines -and $lines.Count -gt 500) {
+        $lines | Select-Object -Last 500 | Set-Content -LiteralPath $logFile -Encoding UTF8
+    }
+} catch {}
+
+if ($totalErrors -gt 0) {
+    exit 1
+}

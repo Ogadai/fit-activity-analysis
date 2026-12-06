@@ -13,9 +13,11 @@ from typing import Any
 import uvicorn
 from mcp.server.fastmcp import FastMCP
 from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
 
-from src import config, db, gemini_proxy, scheduler
+from src import config, db, gemini_proxy, scheduler, zwift_workout
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +39,13 @@ mcp = FastMCP(
         "get_activity_timeline(activity_id) for the full segment-by-segment breakdown of climbs, "
         "efforts, power, and heart rate. "
         "Whenever you create or revise a training plan, call save_training_plan() (or "
-        "update_training_plan()) to store it in the database."
+        "update_training_plan()) to store it in the database. "
+        "Whenever the user asks for a Zwift workout file (.zwo) or asks you to build/save a "
+        "Zwift workout, call get_zwift_workout_guide() first, craft a fun and engaging workout "
+        "with plenty of <textevent> in-ride messages that explain the physiological purpose and "
+        "benefits of each block while entertaining and motivating the rider, and save it with "
+        "save_zwift_workout(filename, zwo_xml). If save_zwift_workout() returns validation "
+        "errors, fix every reported error and retry save_zwift_workout() until it succeeds."
     ),
     host=config.MCP_HOST,
     port=config.MCP_PORT,
@@ -87,6 +95,99 @@ Based on the data returned by those tools, my active training plan, any saved at
 2. Recommend a specific session (e.g., exact Zwift route/workout type, interval structure, or active recovery spin).
 3. Specify exact target wattages and heart rate caps calculated from my current rolling `effective_ftp` and `effective_max_hr`, plus expected TSS.
 """
+
+@mcp.prompt()
+def create_zwift_workout(
+    goal: str = "Build a session matched to my current readiness and training plan",
+    duration_minutes: int = 60,
+    style: str = "fun, engaging, and varied",
+) -> str:
+    """
+    Structured prompt to design and save a custom Zwift (.zwo) workout with engaging,
+    educational, and motivating in-ride coaching messages.
+    """
+    return f"""You are acting as my personal AI cycling coach and Zwift workout designer.
+
+Before creating the workout, you MUST call these MCP tools:
+1. `get_training_playbook()`, `get_current_readiness()`, `get_recent_activities(days=10)`, `get_training_plan()`, and `get_athlete_notes()` — to tailor the workout to my current form, rolling FTP, and constraints.
+2. `get_zwift_workout_guide()` — to check the exact `.zwo` XML format, valid tags, attributes, and constraints.
+
+Workout request:
+- Goal / Focus: {goal}
+- Target Duration: ~{duration_minutes} minutes
+- Style / Vibe: {style}
+
+Design guidelines for a great Zwift workout:
+1. **Fun & Engaging Structure:** Avoid monotonous single-block rides unless specifically requested. Use varied cadences, progressive ramps, cadence builds, micro-surges, or playful interval blocks that fit the physiological goal and feel rewarding to ride.
+2. **Rich In-Ride Coaching Messages (`<textevent>`):** Include well-timed `<textevent>` cues throughout the warmup, main sets, recoveries, and cooldown:
+   - Explain *why* we are doing each block and what physiological adaptation it targets (e.g., lactate clearance, aerobic efficiency, neuromuscular snap).
+   - Keep the rider entertained, encouraged, and focused with humor, form/cadence cues, breathing reminders, and hype during hard efforts.
+   - Keep each message punchy (< 160 characters) so it is easy to read on screen mid-effort.
+3. **Accurate Zones:** Remember all Zwift XML power values are decimal fractions of FTP (e.g., `0.88` for 88% FTP), NOT raw watts. In your chat response, also tell me the approximate target watts using my current `effective_ftp`.
+4. **Validate & Save:** Call `save_zwift_workout(filename=..., zwo_xml=...)` using a descriptive filename (e.g. `2026-12-06_sweet_spot_cadence_ignition.zwo`). If `save_zwift_workout()` returns any validation errors, fix them immediately and retry until `saved` is `True`.
+"""
+
+
+@mcp.resource("coach://zwift-zwo-guide")
+def zwift_zwo_guide_resource() -> str:
+    """Condensed Zwift .zwo XML format reference for creating custom workouts."""
+    return zwift_workout.ZWIFT_ZWO_GUIDE
+
+
+@mcp.tool()
+def get_zwift_workout_guide() -> str:
+    """
+    Return the condensed Zwift Workout (.zwo) XML tag & attribute reference.
+    Always consult this before generating XML for save_zwift_workout().
+    """
+    return zwift_workout.ZWIFT_ZWO_GUIDE
+
+
+@mcp.tool()
+def save_zwift_workout(
+    filename: str,
+    zwo_xml: str,
+    rider: str | None = None,
+    overwrite: bool = True,
+) -> dict[str, Any]:
+    """
+    Validate a Zwift workout XML string against the .zwo schema and save it to the
+    rider's Zwift workouts staging folder (e.g. 'andy' or 'chris').
+
+    - filename: Descriptive name (e.g. '2026-12-06_sweet_spot_ignition.zwo'). '.zwo' is added automatically if omitted.
+    - zwo_xml: Complete UTF-8 XML document with root <workout_file>. Power values must be FTP fractions (e.g. 0.88), not watts.
+    - rider: Optional rider folder name (defaults to this server's configured RIDER_NAME).
+    - overwrite: Whether to overwrite an existing file with the same name (default True).
+
+    If validation fails, returns saved=False with a detailed 'errors' list — fix all errors
+    and call save_zwift_workout() again.
+    """
+    effective_ftp: float | None = None
+    try:
+        load = db.compute_training_load()
+        effective_ftp = float(load["effective_ftp"])
+    except Exception:
+        effective_ftp = float(config.DEFAULT_FTP)
+
+    return zwift_workout.save_workout_file(
+        filename=filename,
+        zwo_xml=zwo_xml,
+        rider=rider,
+        effective_ftp=effective_ftp,
+        overwrite=overwrite,
+    )
+
+
+@mcp.tool()
+def list_zwift_workouts(rider: str | None = None) -> dict[str, Any]:
+    """
+    List staged Zwift (.zwo) workout files saved for the rider (defaults to configured RIDER_NAME).
+    """
+    try:
+        return zwift_workout.list_workout_files(rider=rider)
+    except ValueError as exc:
+        return {"error": str(exc)}
+
 
 @mcp.resource("coach://playbook")
 def playbook_resource() -> str:
@@ -550,8 +651,54 @@ async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
         scheduler.stop_scheduler(sched)
 
 
+def _is_workout_sync_authorized(request: Request) -> bool:
+    """Verify optional bearer token on HTTP workout sync endpoints."""
+    expected = config.WORKOUT_SYNC_TOKEN
+    if not expected:
+        return True
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.startswith("Bearer ") and auth_header[7:].strip() == expected:
+        return True
+    return request.query_params.get("token", "").strip() == expected
+
+
+async def _http_list_workouts(request: Request) -> Response:
+    """HTTP manifest endpoint: GET /workouts/{rider} -> JSON list of staged .zwo files."""
+    if not _is_workout_sync_authorized(request):
+        return JSONResponse({"error": "Unauthorized"}, status_code=401)
+    rider = request.path_params.get("rider", "")
+    try:
+        manifest = zwift_workout.list_workout_files(rider=rider)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    return JSONResponse(manifest)
+
+
+async def _http_download_workout(request: Request) -> Response:
+    """HTTP file endpoint: GET /workouts/{rider}/{filename} -> raw .zwo XML."""
+    if not _is_workout_sync_authorized(request):
+        return JSONResponse({"error": "Unauthorized"}, status_code=401)
+    rider = request.path_params.get("rider", "")
+    filename = request.path_params.get("filename", "")
+    try:
+        rider_dir = zwift_workout.get_rider_workouts_dir(rider)
+        safe_name = zwift_workout.sanitize_workout_filename(filename)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+    target = (rider_dir / safe_name).resolve()
+    if rider_dir not in target.parents or not target.is_file():
+        return JSONResponse({"error": f"Workout '{safe_name}' not found."}, status_code=404)
+
+    return PlainTextResponse(
+        target.read_text(encoding="utf-8"),
+        media_type="application/xml; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+    )
+
+
 def create_app() -> Starlette:
-    """Build the combined ASGI app exposing Streamable HTTP (/mcp), SSE (/sse), and Gemini proxy (/gemini/v1)."""
+    """Build the combined ASGI app exposing Streamable HTTP (/mcp), SSE (/sse), Gemini proxy (/gemini/v1), and Zwift workout sync (/workouts)."""
     http_app = mcp.streamable_http_app()
     sse_app = mcp.sse_app()
     proxy_route = Route(
@@ -559,8 +706,12 @@ def create_app() -> Starlette:
         gemini_proxy.gemini_proxy_endpoint,
         methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
     )
+    workout_routes = [
+        Route("/workouts/{rider}", _http_list_workouts, methods=["GET"]),
+        Route("/workouts/{rider}/{filename}", _http_download_workout, methods=["GET"]),
+    ]
     return Starlette(
-        routes=[proxy_route, *http_app.routes, *sse_app.routes],
+        routes=[proxy_route, *workout_routes, *http_app.routes, *sse_app.routes],
         lifespan=_lifespan,
     )
 

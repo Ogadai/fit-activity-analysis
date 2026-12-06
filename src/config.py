@@ -21,6 +21,13 @@ CSV_PATH: Path = Path(os.getenv("CSV_PATH", str(DATA_DIR / "enriched_activities.
 PLAYBOOK_PATH: Path = Path(os.getenv("PLAYBOOK_PATH", str(DATA_DIR / "playbook.md")))
 TOKEN_FILE: Path = Path(os.getenv("TOKEN_FILE", str(DATA_DIR / ".strava_tokens.json")))
 
+# Zwift workout (.zwo) staging & sync settings
+RIDER_NAME: str = os.getenv("RIDER_NAME", "andy").strip().lower()
+ZWIFT_WORKOUTS_DIR: Path = Path(
+    os.getenv("ZWIFT_WORKOUTS_DIR", str(DATA_DIR / "zwift_workouts"))
+)
+WORKOUT_SYNC_TOKEN: str = os.getenv("WORKOUT_SYNC_TOKEN", "").strip()
+
 # MCP server & scheduler settings
 MCP_HOST: str = os.getenv("MCP_HOST", "0.0.0.0")
 MCP_PORT: int = int(os.getenv("MCP_PORT", "8050"))
