@@ -232,7 +232,11 @@ async def _api_test_provider(request: Request) -> JSONResponse:
     if (not raw_key or raw_key == "__KEEP__") and key_field:
         raw_key = str(cfg.get(key_field) or "")
     model = str(body.get("model") or "").strip()
-    base_url = str(body.get("base_url") or cfg.get("custom_base_url") or "").strip()
+    base_url = (
+        str(body.get("base_url") or cfg.get("custom_base_url") or "").strip()
+        if provider == "custom"
+        else ""
+    )
     result = await asyncio.to_thread(
         gemini_coach.test_provider_connection,
         provider,

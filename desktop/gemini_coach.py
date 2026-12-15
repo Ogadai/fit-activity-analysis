@@ -154,7 +154,11 @@ def test_provider_connection(
     if info.get("requires_key") and not key:
         return {"ok": False, "error": f"Please paste your {info['short_name']} API key first."}
 
-    resolved_url = (base_url or info.get("base_url") or "").strip().rstrip("/")
+    resolved_url = (
+        (base_url or info.get("base_url") or "")
+        if prov == "custom"
+        else (info.get("base_url") or base_url or "")
+    ).strip().rstrip("/")
     if not resolved_url:
         return {"ok": False, "error": "Please enter a valid Base URL (e.g. http://localhost:11434/v1)."}
 

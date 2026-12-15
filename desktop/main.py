@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import socket
 import sys
 import threading
@@ -69,13 +70,28 @@ def _configure_logging() -> None:
     log_dir = desktop_settings.get_data_dir() / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file = log_dir / "cycling_coach.log"
+
+    # In PyInstaller windowed mode (console=False), sys.stdout and sys.stderr are None.
+    # Redirect them to a safe file stream so print() and libraries calling .isatty() never crash.
+    had_console = sys.stdout is not None
+    if sys.stdout is None or sys.stderr is None:
+        try:
+            stdio_fh = open(log_dir / "stdio.log", "a", encoding="utf-8", buffering=1)
+        except OSError:
+            stdio_fh = open(os.devnull, "w", encoding="utf-8")
+        if sys.stdout is None:
+            sys.stdout = stdio_fh
+        if sys.stderr is None:
+            sys.stderr = stdio_fh
+
     handlers: list[logging.Handler] = [logging.FileHandler(log_file, encoding="utf-8")]
-    if sys.stdout is not None:
+    if had_console and sys.stdout is not None:
         handlers.append(logging.StreamHandler(sys.stdout))
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         handlers=handlers,
+        force=True,
     )
 
 
@@ -97,6 +113,8 @@ def main() -> None:
         host="127.0.0.1",
         port=port,
         log_level="warning",
+        log_config=None,
+        use_colors=False,
         access_log=False,
     )
     server = uvicorn.Server(uv_config)
