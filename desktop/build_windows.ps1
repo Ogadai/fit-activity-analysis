@@ -24,7 +24,7 @@ $DistDir    = Join-Path $DesktopDir "dist"
 $BuildDir   = Join-Path $DesktopDir "build"
 $OutputDir  = Join-Path $DesktopDir "output"
 
-Write-Host "=== AI Cycling Coach — Windows Desktop Builder ===" -ForegroundColor Cyan
+Write-Host "=== AI Cycling Coach - Windows Desktop Builder ===" -ForegroundColor Cyan
 Write-Host "Repository root : $RepoRoot"
 Write-Host "Isolated venv   : $VenvDir"
 
@@ -83,7 +83,7 @@ if (-not $SkipInstaller -and $Iscc) {
     Write-Host "  Installer : $(Join-Path $OutputDir 'CyclingCoach-Setup.exe')" -ForegroundColor Green
     Write-Host "  Portable  : $PortableZip" -ForegroundColor Green
 } else {
-    Write-Host "`nPyInstaller build & Portable ZIP succeeded!" -ForegroundColor Green
+    Write-Host "`nPyInstaller build and Portable ZIP succeeded!" -ForegroundColor Green
     Write-Host "  App folder : $AppBundle\CyclingCoach.exe" -ForegroundColor Green
     Write-Host "  Portable   : $PortableZip" -ForegroundColor Green
     if (-not $SkipInstaller) {
