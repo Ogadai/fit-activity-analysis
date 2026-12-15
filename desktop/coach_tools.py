@@ -28,8 +28,108 @@ _MAX_QUERY_ROWS = 200
 _READ_ONLY_PREFIX_RE = re.compile(r"^\s*(SELECT|WITH|EXPLAIN)\b", re.IGNORECASE)
 
 
-def build_coach_system_instruction(cfg: dict[str, Any] | None = None) -> str:
-    """Build the pre-configured Cycling Coach system prompt tailored to the athlete's profile."""
+def _extract_playbook_digest(full_text: str, max_chars: int = 1800) -> str:
+    """Extract the most actionable sections (responder findings + coaching rules) from playbook.md."""
+    text = (full_text or "").strip()
+    if not text or "No personal playbook has been generated" in text:
+        return "No personal playbook generated yet."
+    if len(text) <= max_chars:
+        return text
+
+    # Prefer the opening summary plus the final Actionable Coaching Rules section
+    rules_match = re.search(r"(^##\s+.*(?:Coaching Rules|Actionable|Directives).*$)", text, re.IGNORECASE | re.MULTILINE)
+    if rules_match:
+        rules_part = text[rules_match.start() :].strip()
+        head_budget = max(400, max_chars - min(len(rules_part), int(max_chars * 0.6)) - 60)
+        head_part = text[:head_budget].rstrip()
+        tail_part = rules_part[: max_chars - len(head_part) - 50].rstrip()
+        return f"{head_part}\n...\n{tail_part}"
+
+    half = max_chars // 2
+    return f"{text[:half].rstrip()}\n...\n{text[-half:].lstrip()}"
+
+
+def build_live_context_snapshot(days: int = 10, compact: bool = False) -> str:
+    """
+    Build a concise, high-signal Markdown snapshot of the athlete's live readiness,
+    recent rides (with exact Activity IDs and timeline summaries), active training plan,
+    athlete notes, and Playbook rules.
+
+    Pre-injecting this into the system prompt lets the coach answer most questions
+    (like 'Analyse my ride today' or 'What should I ride today?') in ONE single API call
+    instead of burning 2+ tool round-trips against tight free-tier TPM limits (e.g. Groq 8k TPM).
+    """
+    readiness = get_current_readiness()
+    recent = get_recent_activities(days=days, include_timeline=True)
+    active_plan = app_db.get_active_training_plan()
+    notes = app_db.get_athlete_notes(active_only=True, include_expired=False)
+    playbook = get_training_playbook()
+
+    lines = [
+        "### LIVE ATHLETE SNAPSHOT (Already loaded — no need to call get_coaching_brief unless you need older data)",
+        (
+            f"- Readiness ({readiness['as_of_date']}): eFTP **{readiness['effective_ftp']} W** "
+            f"({readiness['effective_ftp_w_per_kg']} W/kg @ {readiness['weight_kg']} kg) | "
+            f"Max HR {readiness['effective_max_hr']} bpm | "
+            f"CTL {readiness['ctl']} | ATL {readiness['atl']} | TSB {readiness['tsb']} ({readiness['readiness_status']})"
+        ),
+    ]
+
+    acts = recent.get("activities") or []
+    max_rides = 6 if compact else 10
+    lines.append(f"\n#### Recent Rides (Last {days} Days, newest first — {len(acts)} total)")
+    if not acts:
+        lines.append("- No rides logged in the last 10 days.")
+    else:
+        lines.append("| Date | ID | Ride | Min | Dist | NP/AvgW | IF | TSS | AvgHR | Dec% | Surges |")
+        lines.append("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+        for a in acts[:max_rides]:
+            dur_s = a.get("Moving Time") or a.get("Elapsed Time") or 0
+            dur_m = round(float(dur_s) / 60.0) if dur_s else 0
+            dist = f"{float(a['Distance']):.1f}k" if a.get("Distance") is not None else "-"
+            pwr = a.get("normalized_power") or a.get("Average Watts")
+            pwr_s = f"{round(float(pwr))}W" if pwr is not None else "-"
+            inf_s = f"{float(a['intensity_factor']):.2f}" if a.get("intensity_factor") is not None else "-"
+            tss_s = f"{round(float(a['tss']))}" if a.get("tss") is not None else "-"
+            hr_s = f"{round(float(a['Average Heart Rate']))}" if a.get("Average Heart Rate") is not None else "-"
+            dec_s = f"{float(a['aerobic_decoupling_pct']):.1f}" if a.get("aerobic_decoupling_pct") is not None else "-"
+            surges_s = str(int(a["hiit_surges_count"])) if a.get("hiit_surges_count") is not None else "-"
+            name_clean = str(a.get("Activity Name") or "Ride").replace("|", "/")[:36]
+            lines.append(
+                f"| {a.get('activity_date_iso', '')} | {a.get('Activity ID', '')} | {name_clean} | "
+                f"{dur_m} | {dist} | {pwr_s} | {inf_s} | {tss_s} | {hr_s} | {dec_s} | {surges_s} |"
+            )
+
+        # Attach short timeline highlights for the 3 newest rides that have one
+        tl_lines = []
+        for a in acts[:3]:
+            tl = a.get("timeline_summary")
+            if tl:
+                cap = 180 if compact else 320
+                snippet = tl if len(tl) <= cap else tl[: cap - 3] + "..."
+                tl_lines.append(f"- {a.get('activity_date_iso')} ({a.get('Activity Name')}, ID {a.get('Activity ID')}): {snippet}")
+        if tl_lines:
+            lines.append("\nRecent Ride Timelines:\n" + "\n".join(tl_lines))
+
+    if active_plan:
+        plan_cap = 700 if compact else 1800
+        p_body = str(active_plan.get("plan_content") or "").strip()
+        if len(p_body) > plan_cap:
+            p_body = p_body[:plan_cap].rstrip() + "... [call get_training_plan() for full text]"
+        lines.append(f"\n#### Active Training Plan: {active_plan.get('title')}\n{p_body}")
+
+    if notes:
+        lines.append("\n#### Saved Athlete Notes")
+        for n in notes[:8]:
+            lines.append(f"- [{n.get('category', 'note')}] {n.get('content', '')}")
+
+    pb_digest = _extract_playbook_digest(playbook, max_chars=1400 if compact else 3600)
+    lines.append(f"\n#### Personal Playbook Summary (call get_training_playbook() for full document)\n{pb_digest}")
+    return "\n".join(lines)
+
+
+def build_coach_system_instruction(cfg: dict[str, Any] | None = None, *, compact: bool = False) -> str:
+    """Build the pre-configured Cycling Coach system prompt with live context pre-injected."""
     s = cfg if cfg is not None else desktop_settings.load_settings()
     name = (s.get("athlete_name") or "the athlete").strip()
     weight = float(s.get("weight_kg") or 75.0)
@@ -38,43 +138,26 @@ def build_coach_system_instruction(cfg: dict[str, Any] | None = None) -> str:
         custom_dir=str(s.get("zwift_workouts_dir") or ""),
     )
     zwift_note = (
-        f"Zwift workouts you save with save_zwift_workout() are automatically copied directly into "
-        f"{name}'s local Zwift Custom Workouts folder ({zwift_dest})."
+        f"Saved Zwift .zwo workouts are automatically copied into {name}'s Zwift folder ({zwift_dest})."
         if zwift_dest
-        else "Zwift workouts you save with save_zwift_workout() are stored in the app's Workouts tab for one-click export."
+        else "Saved Zwift .zwo workouts appear in the app's Workouts tab."
     )
 
-    return f"""You are {name}'s personal AI cycling coach.
-Today's date is {date.today().isoformat()}.
-Athlete profile: Name = {name}, Weight = {weight:.1f} kg (always compute W/kg alongside watts using {weight:.1f} kg).
+    live_snapshot = build_live_context_snapshot(days=10, compact=compact)
+
+    return f"""You are {name}'s personal AI cycling coach. Today is {date.today().isoformat()}.
+Athlete: {name}, {weight:.1f} kg (always give watts AND W/kg using {weight:.1f} kg, and HR caps from effective_max_hr).
 {zwift_note}
 
-COACHING WORKFLOW RULES:
-1. Whenever {name} asks for cycling or Zwift training advice, session recommendations, training plans,
-   race/ride analysis, or recovery guidance, ALWAYS call `get_coaching_brief(days=10)` FIRST.
-   This single bundled call returns the Personal Playbook, current readiness (CTL/ATL/TSB/eFTP/Max HR),
-   last 10 days of rides with timeline summaries, active training plan, and saved athlete notes in ONE round-trip.
-   (Only call individual tools like `get_activity_timeline()`, `get_recent_activities(days=60)`, or
-   `query_training_database()` if you specifically need deeper historical detail.)
-2. Base all target wattages on the rolling `effective_ftp` (and mention W/kg using {weight:.1f} kg)
-   and all heart rate caps on `effective_max_hr`. Respect the personal responder rules in
-   `playbook.md`, any active training plan, and all saved athlete notes/constraints.
-3. Whenever {name} shares schedule constraints, availability changes, injuries, illnesses, travel,
-   upcoming events, or preferences for future sessions, immediately call `save_athlete_note()`
-   (or `update_athlete_note()` if replacing an existing note) so it is remembered in future chats.
-4. Whenever {name} asks how a specific ride or race unfolded, inspect `timeline_summary` from
-   `get_coaching_brief()` or call `get_activity_timeline(activity_id)` for the full climb/effort breakdown.
-5. Whenever you create or revise a training plan, ALWAYS call `save_training_plan()` (or
-   `update_training_plan()`) so it appears in the Training Plan panel and persists across sessions.
-6. Whenever {name} asks for a Zwift workout file (`.zwo`) or asks you to build/save a Zwift workout:
-   - Call `get_zwift_workout_guide()` (you can call it alongside `get_coaching_brief()`).
-   - Design a fun, engaging, physiologically purposeful workout with rich `<textevent>` in-ride messages
-     that explain the purpose/benefits of each block while motivating and entertaining the rider.
-   - Use decimal fractions of FTP (e.g. `0.88` for 88% FTP) — NEVER raw watts in XML.
-   - Call `save_zwift_workout(filename, zwo_xml)` with a descriptive filename (e.g. `2026-12-15_sweet_spot_spark.zwo`).
-   - If `save_zwift_workout()` returns validation errors, fix every error and retry until `saved` is True.
-   - In your reply, include the approximate target wattages based on {name}'s current `effective_ftp` and confirm where it was saved.
-7. Be encouraging, clear, structured, and concise. Use Markdown tables for workout blocks or weekly schedules.
+COACHING RULES:
+1. Your LIVE ATHLETE SNAPSHOT below ALREADY contains {name}'s current readiness, recent rides (with exact Activity IDs and dates), active training plan, notes, and Playbook summary. Use it directly to answer questions immediately — do NOT ask the user for an Activity ID if the ride is already in the table below, and do NOT redundantly call get_coaching_brief() unless you need more than 10 days of history.
+2. If {name} asks for a deep climb-by-climb breakdown of a specific ride, call `get_activity_timeline(activity_id)` using the ID from the table below.
+3. If {name} shares schedule constraints, injuries, events, or preferences, call `save_athlete_note()`.
+4. If you create or revise a training plan, call `save_training_plan()` (or `update_training_plan()`).
+5. If {name} asks for a Zwift workout (`.zwo`), call `get_zwift_workout_guide()` first, craft an engaging workout with motivating `<textevent>` messages using FTP decimal fractions (NEVER raw watts), and call `save_zwift_workout(filename, zwo_xml)` (retrying if validation errors are reported).
+6. Be encouraging, specific, and concise. Use Markdown tables for workout blocks or weekly schedules.
+
+{live_snapshot}
 """
 
 
@@ -892,19 +975,59 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
 ]
 
 
-def openai_tool_declarations() -> list[dict[str, Any]]:
-    """Convert ``TOOL_DECLARATIONS`` to standard OpenAI Chat Completions tool schema (Groq/OpenRouter/Ollama)."""
-    return [
-        {
-            "type": "function",
-            "function": {
-                "name": t["name"],
-                "description": t["description"],
-                "parameters": t["parameters"],
-            },
-        }
-        for t in TOOL_DECLARATIONS
-    ]
+_COMPACT_OPENAI_TOOL_NAMES = frozenset(
+    {
+        "get_activity_timeline",
+        "get_recent_activities",
+        "get_training_playbook",
+        "query_training_database",
+        "save_training_plan",
+        "update_training_plan",
+        "save_athlete_note",
+        "update_athlete_note",
+        "get_zwift_workout_guide",
+        "save_zwift_workout",
+        "sync_intervals_now",
+    }
+)
+
+
+def openai_tool_declarations(compact: bool = False) -> list[dict[str, Any]]:
+    """
+    Convert ``TOOL_DECLARATIONS`` to standard OpenAI Chat Completions tool schema.
+    When ``compact=True`` (used for tight-TPM providers like Groq 8k TPM), omits tools
+    already pre-injected into the live snapshot and shortens descriptions to save tokens.
+    """
+    out: list[dict[str, Any]] = []
+    for t in TOOL_DECLARATIONS:
+        if compact and t["name"] not in _COMPACT_OPENAI_TOOL_NAMES:
+            continue
+        desc = t["description"]
+        params = t["parameters"]
+        if compact:
+            if len(desc) > 85:
+                desc = desc.split(".")[0].strip() + "."
+            raw_props = (params or {}).get("properties") or {}
+            lean_props = {}
+            for k, v in raw_props.items():
+                prop = {pk: pv for pk, pv in v.items() if pk != "description"}
+                lean_props[k] = prop
+            params = {
+                "type": "object",
+                "properties": lean_props,
+                **({"required": params["required"]} if params.get("required") else {}),
+            }
+        out.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": t["name"],
+                    "description": desc,
+                    "parameters": params,
+                },
+            }
+        )
+    return out
 
 
 _TOOL_REGISTRY: dict[str, Any] = {

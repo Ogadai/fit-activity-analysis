@@ -323,6 +323,27 @@
   // -------------------------------------------------------------------------
   // Setup Wizard
   // -------------------------------------------------------------------------
+  function highlightCta(btnEl) {
+    if (!btnEl || btnEl.classList.contains("hidden")) return;
+    btnEl.classList.remove("attention");
+    void btnEl.offsetWidth; // restart CSS animation cleanly
+    btnEl.classList.add("attention");
+    setTimeout(() => btnEl.classList.remove("attention"), 3600);
+  }
+
+  function updateWizardModelDesc() {
+    const provId = $("#wiz-provider").value;
+    const p = getProviderDef(provId);
+    const modelId = $("#wiz-model").value;
+    const descEl = $("#wiz-model-desc");
+    if (!p || p.id === "web_only") {
+      descEl.textContent = "";
+      return;
+    }
+    const m = (p.models || []).find((item) => item.id === modelId);
+    descEl.textContent = m?.description || "";
+  }
+
   function updateWizardProviderUI(providerId) {
     const s = state.settings || {};
     const p = getProviderDef(providerId);
@@ -330,6 +351,7 @@
 
     $("#wiz-provider-help").textContent = p.help || "";
     const signupBtn = $("#btn-wiz-provider-signup");
+    signupBtn.classList.remove("attention");
     if (p.signup_url) {
       signupBtn.textContent = p.signup_label || "Get Key ↗";
       signupBtn.dataset.signupUrl = p.signup_url;
@@ -339,20 +361,15 @@
     }
 
     const isWebOnly = p.id === "web_only";
-    const isCustom = p.id === "custom";
-    $("#wiz-model-wrap").classList.toggle("hidden", isWebOnly || isCustom);
-    $("#wiz-custom-fields").classList.toggle("hidden", !isCustom);
+    $("#wiz-model-wrap").classList.toggle("hidden", isWebOnly);
     $("#wiz-key-row").classList.toggle("hidden", isWebOnly);
     $("#wiz-webonly-note").classList.toggle("hidden", !isWebOnly);
 
-    if (!isWebOnly && !isCustom) {
+    if (!isWebOnly) {
       const preselect = s.ai_provider === p.id ? s.ai_model : "";
       populateModelSelect($("#wiz-model"), p.models || [], preselect);
     }
-    if (isCustom) {
-      $("#wiz-custom-url").value = s.custom_base_url || p.base_url || "http://localhost:11434/v1";
-      $("#wiz-custom-model").value = s.custom_model || "qwen3:14b";
-    }
+    updateWizardModelDesc();
 
     const keyInput = $("#wiz-ai-key");
     keyInput.value = "";
@@ -385,32 +402,50 @@
       $("#wiz-archive-path").value = s.last_archive_dir;
     }
 
-    // Local Zwift Activities quick pills
+    // Alternative: Local Zwift Activities quick pills
     const pills = $("#wiz-local-activities-pills");
+    const zwiftWrap = $("#wiz-local-zwift-wrap");
     const actDirs = z.activities_dirs || [];
     if (actDirs.length > 0) {
+      zwiftWrap.classList.remove("hidden");
       pills.innerHTML = actDirs
         .map((d) => {
           const parts = String(d.path || "").split(/[\\/]/).filter(Boolean);
           const shortPath = parts.slice(-3).join("\\") || d.source;
           return (
             `<button type="button" class="pill-btn" data-archive-pick="${escHtml(d.path)}" title="${escHtml(d.path)}">` +
-            `Use ${escHtml(shortPath)} (${d.fit_count} .fit files)` +
+            `Import ${escHtml(shortPath)} (${d.fit_count} .fit files)` +
             `</button>`
           );
         })
         .join("");
       pills.querySelectorAll("[data-archive-pick]").forEach((btn) => {
         btn.addEventListener("click", () => {
-          $("#wiz-archive-path").value = btn.getAttribute("data-archive-pick");
+          const picked = btn.getAttribute("data-archive-pick");
+          $("#wiz-archive-path").value = picked;
+          startArchiveImport(
+            picked,
+            $("#wiz-import-bar"),
+            $("#wiz-import-text"),
+            $("#wiz-import-progress"),
+            $("#wiz-import-status")
+          );
         });
       });
     } else {
+      zwiftWrap.classList.add("hidden");
       pills.innerHTML = "";
     }
 
-    $("#btn-wiz-sync-intervals-init").classList.toggle("hidden", !s.has_intervals_api_key);
+    updateStep3AltVisibility();
     updateWizardPlaybookHint();
+  }
+
+  function updateStep3AltVisibility() {
+    const hasIcu = Boolean($("#wiz-intervals-key")?.value.trim() || state.settings?.has_intervals_api_key);
+    const hasZwift = Boolean((state.zwiftEnv?.activities_dirs || []).length > 0);
+    $("#wiz-intervals-alt-wrap").classList.toggle("hidden", !hasIcu);
+    $("#wiz-no-alt-note").classList.toggle("hidden", hasIcu || hasZwift);
   }
 
   function renderWizardZwiftDetection(z, s) {
@@ -447,8 +482,8 @@
       li.classList.toggle("done", s < step);
     }
     if (step === 3) {
-      const hasIcu = Boolean($("#wiz-intervals-key").value.trim() || state.settings?.has_intervals_api_key);
-      $("#btn-wiz-sync-intervals-init").classList.toggle("hidden", !hasIcu);
+      updateStep3AltVisibility();
+      updateWizardPlaybookHint();
     }
     if (step === 4) {
       updateWizardPlaybookHint();
@@ -457,10 +492,14 @@
 
   function updateWizardPlaybookHint() {
     const count = state.readiness?.total_activities || 0;
+    const s3Hint = $("#wiz-step3-count-hint");
+    if (s3Hint) {
+      s3Hint.textContent = count > 0 ? `✓ ${count} rides ready` : "Import rides before continuing";
+    }
     $("#wiz-playbook-rides-hint").textContent =
       count > 0
         ? `${count} rides ready in your local database (rolling eFTP: ${state.readiness.effective_ftp} W).`
-        : "No rides imported yet — import your Zwift archive in Step 3 or sync Intervals.icu first.";
+        : "No rides imported yet — go back to Step 3 to import your Strava archive, Zwift files, or Intervals.icu first.";
   }
 
   async function saveWizardStep1() {
@@ -496,21 +535,16 @@
     const hasSaved = p?.key_field ? Boolean(state.settings?.[`has_${p.key_field}`]) : false;
 
     if (p?.requires_key && !keyVal && !hasSaved) {
+      highlightCta($("#btn-wiz-provider-signup"));
       setStatus(
         $("#wiz-ai-status"),
-        `Paste your ${p.short_name} API key — or switch to "Free Web Chat Mode" for zero-key setup.`,
+        `No ${p.short_name} API key entered yet — click "${p.signup_label}" above to create one in 30 seconds, or switch to "Free Web Chat Mode".`,
         "err"
       );
       return;
     }
 
-    const modelVal =
-      provId === "custom"
-        ? ($("#wiz-custom-model").value.trim() || "qwen3:14b")
-        : provId === "web_only"
-          ? ""
-          : $("#wiz-model").value;
-
+    const modelVal = provId === "web_only" ? "" : $("#wiz-model").value;
     const payload = {
       ai_provider: provId,
       ai_model: modelVal,
@@ -518,10 +552,6 @@
     };
     if (p?.key_field) {
       payload[p.key_field] = keyVal || "__KEEP__";
-    }
-    if (provId === "custom") {
-      payload.custom_base_url = $("#wiz-custom-url").value.trim() || "http://localhost:11434/v1";
-      payload.custom_model = modelVal;
     }
 
     const res = await apiJson("/api/settings", "POST", payload);
@@ -1008,7 +1038,13 @@
               // Refresh readiness/workouts badge silently in case coach saved a workout or synced
               refreshLightState();
             } else if (ev.type === "error") {
-              assistantUi.bodyDiv.innerHTML = `<p class="status-msg err">Error: ${escHtml(ev.error)}</p>`;
+              assistantUi.bodyDiv.innerHTML =
+                `<p class="status-msg err">Error: ${escHtml(ev.error)}</p>` +
+                `<div class="action-row" style="margin-top:8px"><button type="button" class="btn btn-sm btn-secondary js-retry-prompt">↻ Retry Question</button></div>`;
+              assistantUi.bodyDiv.querySelector(".js-retry-prompt")?.addEventListener("click", () => {
+                assistantUi.row.remove();
+                sendChatPrompt(clean);
+              });
             }
           }
         }
@@ -1309,9 +1345,8 @@
     const s = state.settings || {};
     const p = getProviderDef(providerId);
     const isWebOnly = p?.id === "web_only";
-    const isCustom = p?.id === "custom";
-    $("#set-model-wrap").classList.toggle("hidden", isWebOnly || isCustom);
-    if (p && !isWebOnly && !isCustom) {
+    $("#set-model-wrap").classList.toggle("hidden", isWebOnly);
+    if (p && !isWebOnly) {
       const preselect = s.ai_provider === p.id ? s.ai_model : "";
       populateModelSelect($("#set-model"), p.models || [], preselect);
     }
@@ -1336,8 +1371,6 @@
     $("#set-gemini-masked").textContent = s.has_gemini_api_key ? `Saved: ${s.gemini_api_key_masked}` : "Not set";
     $("#set-openrouter-masked").textContent = s.has_openrouter_api_key ? `Saved: ${s.openrouter_api_key_masked}` : "Not set";
     $("#set-intervals-masked").textContent = s.has_intervals_api_key ? `Saved: ${s.intervals_api_key_masked}` : "Not set";
-    $("#set-custom-url").value = s.custom_base_url || "http://localhost:11434/v1";
-    $("#set-custom-model").value = s.custom_model || "qwen3:14b";
 
     $("#set-auto-sync").checked = Boolean(s.auto_sync_on_startup);
     $("#set-zwift-id").value = s.zwift_id || "";
@@ -1375,6 +1408,7 @@
     $("#btn-wiz-next-2").addEventListener("click", saveWizardStep2);
 
     $("#wiz-provider").addEventListener("change", (ev) => updateWizardProviderUI(ev.target.value));
+    $("#wiz-model").addEventListener("change", updateWizardModelDesc);
     $("#btn-wiz-provider-signup").addEventListener("click", (ev) => {
       const url = ev.currentTarget.dataset.signupUrl;
       if (url) apiJson("/api/system/open-url", "POST", { url });
@@ -1383,18 +1417,30 @@
     $("#btn-wiz-test-ai").addEventListener("click", async () => {
       const status = $("#wiz-ai-status");
       const provId = $("#wiz-provider").value;
-      const modelVal = provId === "custom" ? $("#wiz-custom-model").value.trim() : $("#wiz-model").value;
+      const p = getProviderDef(provId);
+      const rawKey = $("#wiz-ai-key").value.trim();
+      const hasSaved = p?.key_field ? Boolean(state.settings?.[`has_${p.key_field}`]) : false;
+
+      if (p?.requires_key && !rawKey && !hasSaved) {
+        highlightCta($("#btn-wiz-provider-signup"));
+        setStatus(
+          status,
+          `Paste your ${p.short_name} API key first — click "${p.signup_label}" above to get one free!`,
+          "err"
+        );
+        return;
+      }
+
+      const modelVal = $("#wiz-model").value;
       setStatus(status, "Testing connection & checking live models...");
       const res = await apiJson("/api/test/provider", "POST", {
         provider: provId,
-        api_key: $("#wiz-ai-key").value.trim() || "__KEEP__",
+        api_key: rawKey || "__KEEP__",
         model: modelVal,
-        base_url: provId === "custom" ? $("#wiz-custom-url").value.trim() : "",
       });
-      if (Array.isArray(res.available_models) && res.available_models.length > 0 && provId !== "custom") {
+      if (Array.isArray(res.available_models) && res.available_models.length > 0) {
         populateModelSelect($("#wiz-model"), res.available_models, res.model || modelVal);
-      } else if (res.model && provId === "custom") {
-        $("#wiz-custom-model").value = res.model;
+        updateWizardModelDesc();
       }
       setStatus(status, res.ok ? res.message : res.error, res.ok ? "ok" : "err");
     });
@@ -1403,9 +1449,19 @@
       const status = $("#wiz-intervals-status");
       const af = $("#wiz-intervals-autofill");
       af.classList.add("hidden");
+      const rawIKey = $("#wiz-intervals-key").value.trim();
+      if (!rawIKey && !state.settings?.has_intervals_api_key) {
+        highlightCta($("#btn-wiz-intervals-signup"));
+        setStatus(
+          status,
+          'No Intervals.icu key pasted yet — click "Get Intervals.icu Key ↗" above (Settings → Developer Settings).',
+          "err"
+        );
+        return;
+      }
       setStatus(status, "Testing Intervals.icu connection...");
       const res = await apiJson("/api/test/intervals", "POST", {
-        api_key: $("#wiz-intervals-key").value.trim() || "__KEEP__",
+        api_key: rawIKey || "__KEEP__",
       });
       setStatus(status, res.ok ? res.message : res.error, res.ok ? "ok" : "err");
       if (res.ok && (res.weight_kg || res.ftp || res.max_hr)) {
@@ -1431,7 +1487,7 @@
     });
 
     $("#btn-wiz-browse-archive").addEventListener("click", () =>
-      pickFolderInto($("#wiz-archive-path"), "Select your unzipped Zwift Archive Folder")
+      pickFolderInto($("#wiz-archive-path"), "Select your unzipped Strava Archive Folder")
     );
     $("#btn-wiz-start-import").addEventListener("click", () =>
       startArchiveImport(
@@ -1461,7 +1517,18 @@
 
     $("#btn-wiz-back-3").addEventListener("click", () => setWizardStep(2));
     $("#btn-wiz-skip-3").addEventListener("click", () => setWizardStep(4));
-    $("#btn-wiz-next-3").addEventListener("click", () => setWizardStep(4));
+    $("#btn-wiz-next-3").addEventListener("click", () => {
+      const count = state.readiness?.total_activities || 0;
+      if (count === 0) {
+        setStatus(
+          $("#wiz-import-status"),
+          'Import rides using one of the options above first so Step 4 can build your Playbook (or click "Skip for now" to do this later).',
+          "err"
+        );
+        return;
+      }
+      setWizardStep(4);
+    });
     $("#btn-wiz-back-4").addEventListener("click", () => setWizardStep(3));
     $("#btn-wiz-gen-playbook").addEventListener("click", () => triggerPlaybookGeneration("wizard"));
     $("#btn-wiz-copy-playbook-prompt").addEventListener("click", async () => {
@@ -1473,13 +1540,33 @@
       }
       await copyToClipboard(
         res.prompt,
-        `Playbook analysis prompt copied (${res.rides_analyzed} rides)! Paste it into free Gemini/ChatGPT, then paste the result in My Playbook → Edit.`
+        `Playbook prompt copied (${res.rides_analyzed} rides)! Attach cycling_archive.csv in your chatbot, paste, then paste the reply below.`
       );
       setStatus(
         st,
-        `Copied correlation prompt (${res.rides_analyzed} rides, ${res.blocks_analyzed} blocks). Paste into free web chat, then paste the output into My Playbook → Edit.`,
+        `Copied correlation prompt (${res.rides_analyzed} rides, ${res.blocks_analyzed} blocks). Attach cycling_archive.csv in your chatbot, then paste the reply below.`,
         "ok"
       );
+    });
+    $("#btn-wiz-toggle-paste-pb").addEventListener("click", () => {
+      $("#wiz-paste-pb-wrap").classList.toggle("hidden");
+      setStatus($("#wiz-paste-pb-status"), "");
+    });
+    $("#btn-wiz-save-pasted-pb").addEventListener("click", async () => {
+      const text = $("#wiz-paste-pb-text").value.trim();
+      const st = $("#wiz-paste-pb-status");
+      if (!text) {
+        setStatus(st, "Please paste the Playbook Markdown generated by your chatbot first.", "err");
+        return;
+      }
+      await apiJson("/api/playbook", "PUT", { markdown: text });
+      setStatus(st, "Saved your Personal Playbook!", "ok");
+      $("#nav-playbook-dot").classList.add("hidden");
+      const prev = $("#wiz-playbook-preview");
+      prev.innerHTML = renderMarkdown(text);
+      prev.classList.remove("hidden");
+      $("#wiz-paste-pb-wrap").classList.add("hidden");
+      showToast("Personal Playbook saved!");
     });
     $("#btn-wiz-finish").addEventListener("click", async () => {
       const res = await apiJson("/api/settings", "POST", { setup_complete: true });
@@ -1604,7 +1691,7 @@
       pickFolderInto($("#set-zwift-dir"), "Select your Zwift Workouts Folder")
     );
     $("#btn-set-browse-archive").addEventListener("click", () =>
-      pickFolderInto($("#set-archive-path"), "Select your unzipped Zwift Archive Folder")
+      pickFolderInto($("#set-archive-path"), "Select your unzipped Strava Archive or Zwift Folder")
     );
     $("#btn-set-import").addEventListener("click", () =>
       startArchiveImport(
@@ -1619,10 +1706,7 @@
     $("#settings-form").addEventListener("submit", async (ev) => {
       ev.preventDefault();
       const provId = $("#set-provider").value;
-      const customUrl = $("#set-custom-url").value.trim() || "http://localhost:11434/v1";
-      const customModel = $("#set-custom-model").value.trim() || "qwen3:14b";
-      const activeModel =
-        provId === "custom" ? customModel : provId === "web_only" ? "" : $("#set-model").value;
+      const activeModel = provId === "web_only" ? "" : $("#set-model").value;
 
       const res = await apiJson("/api/settings", "POST", {
         athlete_name: $("#set-name").value.trim(),
@@ -1634,8 +1718,6 @@
         groq_api_key: $("#set-groq-key").value.trim() || "__KEEP__",
         gemini_api_key: $("#set-gemini-key").value.trim() || "__KEEP__",
         openrouter_api_key: $("#set-openrouter-key").value.trim() || "__KEEP__",
-        custom_base_url: customUrl,
-        custom_model: customModel,
         intervals_api_key: $("#set-intervals-key").value.trim() || "__KEEP__",
         auto_sync_on_startup: $("#set-auto-sync").checked,
         zwift_id: $("#set-zwift-id").value.trim(),

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from collections.abc import Iterator
 from typing import Any
@@ -27,6 +28,22 @@ logger = logging.getLogger(__name__)
 
 _MAX_TOOL_ROUNDS = 10
 _RETRY_BACKOFFS_SEC = (1.5, 3.5)
+
+
+_TRY_AGAIN_RE = re.compile(r"try again in\s+(\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
+
+
+def _extract_retry_wait_sec(exc_or_msg: Any, default_wait: float) -> float:
+    """Parse provider 'Please try again in X.Xs' hints (capped at 7s so UI stays responsive)."""
+    m = _TRY_AGAIN_RE.search(str(exc_or_msg))
+    if m:
+        try:
+            suggested = float(m.group(1)) + 0.4
+            if 0.5 <= suggested <= 7.5:
+                return suggested
+        except ValueError:
+            pass
+    return default_wait
 
 
 def _is_payload_too_large(exc_or_msg: Any) -> bool:
@@ -822,7 +839,7 @@ def _stream_openai_session(
             messages.append({"role": role, "content": content})
     messages.append({"role": "user", "content": user_message})
 
-    tools = coach_tools.openai_tool_declarations()
+    tools = coach_tools.openai_tool_declarations(compact=is_groq)
     all_text_parts: list[str] = []
     tool_call_log: list[dict[str, Any]] = []
     prov_label = desktop_settings.PROVIDER_MAP.get(target["provider"], {}).get("short_name", target["provider"])
@@ -842,7 +859,7 @@ def _stream_openai_session(
                 break
             except Exception as exc:
                 if _is_transient_rate_error(exc) and not emitted_any_text and attempt < len(_RETRY_BACKOFFS_SEC):
-                    wait_s = _RETRY_BACKOFFS_SEC[attempt]
+                    wait_s = _extract_retry_wait_sec(exc, _RETRY_BACKOFFS_SEC[attempt])
                     yield {"type": "status", "message": f"{prov_label} rate-limited — retrying in {wait_s:.1f}s..."}
                     time.sleep(wait_s)
                     continue
@@ -920,7 +937,6 @@ def stream_coach_turn(session_id: str, user_message: str) -> Iterator[dict[str, 
         session_id = session["id"]
 
     prior_messages = chat_db.get_messages(session_id)
-    chat_db.add_message(session_id, "user", user_message)
 
     new_title = session["title"]
     if len(prior_messages) == 0:
@@ -928,9 +944,7 @@ def stream_coach_turn(session_id: str, user_message: str) -> Iterator[dict[str, 
         if len(clean_title) > 56:
             clean_title = clean_title[:53].rstrip() + "..."
         new_title = clean_title or "Coaching Chat"
-        chat_db.update_session(session_id, title=new_title)
 
-    system_instruction = coach_tools.build_coach_system_instruction(cfg)
     candidates = [primary, *_build_fallback_targets(primary, cfg)]
     last_error: str = ""
 
@@ -941,6 +955,9 @@ def stream_coach_turn(session_id: str, user_message: str) -> Iterator[dict[str, 
                 "type": "status",
                 "message": f"Primary model busy — falling back to {prov_name} ({target['model']})...",
             }
+
+        is_compact_target = target["provider"] == "groq"
+        system_instruction = coach_tools.build_coach_system_instruction(cfg, compact=is_compact_target)
 
         streamed_any_text = False
         try:
@@ -974,13 +991,23 @@ def stream_coach_turn(session_id: str, user_message: str) -> Iterator[dict[str, 
                 final_text = turn_done["text"] or (
                     "I checked your training data, but didn't produce a text reply. Please try asking again."
                 )
+                # Persist user + assistant messages only after a successful turn so failed
+                # rate-limit attempts don't pollute conversation history with orphan 'retry' turns.
+                chat_db.add_message(session_id, "user", user_message)
                 saved_msg = chat_db.add_message(
                     session_id,
                     "assistant",
                     final_text,
                     tool_calls=turn_done["tool_calls"],
                 )
-                chat_db.update_session(session_id, last_interaction_id=turn_done.get("last_interaction_id"))
+                if len(prior_messages) == 0:
+                    chat_db.update_session(
+                        session_id,
+                        title=new_title,
+                        last_interaction_id=turn_done.get("last_interaction_id"),
+                    )
+                else:
+                    chat_db.update_session(session_id, last_interaction_id=turn_done.get("last_interaction_id"))
                 yield {
                     "type": "done",
                     "session_id": session_id,

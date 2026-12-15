@@ -349,6 +349,7 @@ async def _api_open_external_url(request: Request) -> JSONResponse:
         "https://openrouter.ai",
         "https://intervals.icu",
         "https://www.zwift.com",
+        "https://www.strava.com",
         "https://chatgpt.com",
         "https://gemini.google.com",
         "https://claude.ai",

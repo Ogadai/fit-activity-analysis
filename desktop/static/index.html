@@ -23,7 +23,7 @@
         <ol class="stepper" id="wizard-stepper" aria-label="Setup steps">
           <li class="step active" data-step="1"><span>1</span> Profile &amp; Zwift</li>
           <li class="step" data-step="2"><span>2</span> API Keys</li>
-          <li class="step" data-step="3"><span>3</span> Zwift Archive</li>
+          <li class="step" data-step="3"><span>3</span> Ride History</li>
           <li class="step" data-step="4"><span>4</span> Playbook</li>
         </ol>
       </header>
@@ -88,7 +88,7 @@
       <!-- Step 2: AI Provider & Intervals.icu Keys -->
       <section class="wizard-pane hidden" id="wiz-step-2">
         <h2>Connect your AI Coach &amp; Intervals.icu</h2>
-        <p class="muted">Your keys are stored locally on your PC only. Pick a free no-card API (like Groq or Gemini Free Tier), or choose Zero-Key Web Chat Mode.</p>
+        <p class="muted">Your keys stay strictly on your own PC. Pick a free no-card AI provider below, or choose Zero-Key Web Chat Mode if you'd rather copy &amp; paste into ChatGPT / Gemini / Claude.</p>
 
         <div class="card-panel">
           <div class="panel-head">
@@ -96,7 +96,7 @@
               <h3>1. AI Coach Provider <span class="badge badge-req">Free Options Available</span></h3>
               <p class="muted" id="wiz-provider-help">Pick how your coach connects to AI.</p>
             </div>
-            <button type="button" class="btn btn-sm btn-ghost" id="btn-wiz-provider-signup">Get Free Key ↗</button>
+            <button type="button" class="btn btn-sm btn-link-cta" id="btn-wiz-provider-signup">Get Free Key ↗</button>
           </div>
 
           <div class="form-grid compact">
@@ -109,17 +109,17 @@
               <select id="wiz-model"></select>
             </label>
           </div>
+          <p class="model-desc-hint" id="wiz-model-desc"></p>
 
-          <div id="wiz-custom-fields" class="form-grid compact hidden">
-            <label class="field">
-              <span>OpenAI-Compatible Base URL</span>
-              <input type="text" id="wiz-custom-url" placeholder="http://localhost:11434/v1" />
-            </label>
-            <label class="field">
-              <span>Custom Model Name</span>
-              <input type="text" id="wiz-custom-model" placeholder="qwen3:14b" />
-            </label>
-          </div>
+          <details class="guide-details">
+            <summary>Which AI provider should I pick?</summary>
+            <ul class="guide-list">
+              <li><strong>Groq (Free, No Card):</strong> Easiest &amp; fastest free built-in chat — great place to start.</li>
+              <li><strong>Google Gemini:</strong> Huge memory &amp; runs Python code when building your Playbook. Free tier works (can be busy at peak times); Pay-As-You-Go costs ~£1/month for top models with no busy errors.</li>
+              <li><strong>OpenRouter:</strong> Handy backup (50 free requests/day across rotating free models).</li>
+              <li><strong>Free Web Chat Mode:</strong> Skip API keys completely — copy ready-made briefs straight into free ChatGPT, Gemini, or Claude in your browser.</li>
+            </ul>
+          </details>
 
           <div id="wiz-key-row" class="input-with-btn">
             <input type="password" id="wiz-ai-key" placeholder="Paste your API key..." autocomplete="off" />
@@ -137,9 +137,9 @@
           <div class="panel-head">
             <div>
               <h3>2. Intervals.icu API Key <span class="badge">Recommended</span></h3>
-              <p class="muted">Automatically syncs your new rides every time you open the app. Go to <strong>Intervals.icu → Settings → Developer Settings</strong>.</p>
+              <p class="muted">Automatically syncs your new rides every time you open the app. Open <strong>Intervals.icu → Settings → Developer Settings</strong>, copy your <strong>API Key</strong>, and make sure Zwift/Garmin/Wahoo is connected directly to Intervals.icu.</p>
             </div>
-            <button type="button" class="btn btn-sm btn-ghost" data-open-url="https://intervals.icu/settings">Open Intervals.icu ↗</button>
+            <button type="button" class="btn btn-sm btn-link-cta" id="btn-wiz-intervals-signup" data-open-url="https://intervals.icu/settings">Get Intervals.icu Key ↗</button>
           </div>
           <div class="input-with-btn">
             <input type="password" id="wiz-intervals-key" placeholder="Paste your Intervals.icu API key" autocomplete="off" />
@@ -155,42 +155,69 @@
         </div>
       </section>
 
-      <!-- Step 3: Import Historical Zwift Archive -->
+      <!-- Step 3: Import Historical Ride Archive -->
       <section class="wizard-pane hidden" id="wiz-step-3">
-        <h2>Import your historical Zwift rides</h2>
+        <h2>Import your historical rides</h2>
         <p class="muted">
-          Point the app at the <strong>unzipped folder</strong> from your Zwift data export (downloaded from Zwift.com),
-          or your local Windows <code>Documents\Zwift\Activities</code> folder. We'll analyse every <code>.fit</code> file
-          to compute your rolling 90-day eFTP, power zones, HIIT surges, and aerobic decoupling.
+          <strong>Import your rides using one of the options below before moving to Step 4</strong> — your coach needs
+          historical rides to calculate your rolling 90-day eFTP, power zones, and personal Playbook correlations.
         </p>
 
-        <div class="card-panel">
-          <label class="field">
-            <span>Unzipped Zwift Archive Folder</span>
+        <!-- Primary / Recommended Route: Unzipped Strava Account Archive -->
+        <div class="card-panel primary-option-card">
+          <div class="panel-head">
+            <div>
+              <h3>Option 1: Unzipped Strava Archive Folder <span class="badge badge-req">Recommended — Best Results</span></h3>
+              <p class="muted">
+                Contains your complete multi-year indoor &amp; outdoor history with ride names and full <code>.fit</code> telemetry.
+                In Strava on the web go to <strong>Settings → My Account → Download or Delete Your Account → Request Your Archive</strong>,
+                then <strong>unzip</strong> the downloaded file and pick that folder below.
+              </p>
+            </div>
+            <button type="button" class="btn btn-sm btn-link-cta" data-open-url="https://www.strava.com/athlete/delete_your_account">Request Strava Export ↗</button>
+          </div>
+
+          <label class="field" style="margin-top:12px;">
+            <span>Unzipped Strava Archive Folder</span>
             <div class="input-with-btn">
-              <input type="text" id="wiz-archive-path" placeholder="Select the unzipped folder containing your Zwift .fit files..." />
+              <input type="text" id="wiz-archive-path" placeholder="Browse to your unzipped Strava export folder (containing activities.csv)..." />
               <button type="button" class="btn btn-secondary" id="btn-wiz-browse-archive">Browse Folder...</button>
+              <button type="button" class="btn btn-primary" id="btn-wiz-start-import">Import Rides From Folder</button>
             </div>
           </label>
-          <div id="wiz-local-activities-pills" class="quick-pills"></div>
-
-          <div class="action-row">
-            <button type="button" class="btn btn-primary" id="btn-wiz-start-import">Import Rides From Folder</button>
-            <button type="button" class="btn btn-secondary hidden" id="btn-wiz-sync-intervals-init">Or Sync Recent From Intervals.icu</button>
-          </div>
-
-          <div id="wiz-import-progress" class="progress-wrap hidden">
-            <div class="progress-track">
-              <div class="progress-fill" id="wiz-import-bar" style="width: 0%"></div>
-            </div>
-            <p class="progress-text" id="wiz-import-text">Preparing...</p>
-          </div>
-          <div class="status-msg" id="wiz-import-status"></div>
         </div>
+
+        <!-- Secondary / Alternative Options -->
+        <div class="alt-panel">
+          <h3>Don't have a Strava export yet? Alternative ways to import:</h3>
+          <p class="muted" style="margin:2px 0 8px; font-size:12.5px;">
+            These work great to get started right away, though they usually hold fewer rides or less metadata than a full Strava archive (you can always import a Strava archive later in Settings — duplicates are skipped automatically).
+          </p>
+          <div id="wiz-local-zwift-wrap" class="hidden" style="margin-bottom:10px;">
+            <div class="alt-sublabel">Local Zwift <code>.fit</code> files detected on this PC (click one to select &amp; import):</div>
+            <div id="wiz-local-activities-pills" class="quick-pills"></div>
+          </div>
+          <div id="wiz-intervals-alt-wrap" class="hidden">
+            <div class="alt-sublabel">Or pull your last 12 months directly from Intervals.icu:</div>
+            <div class="action-row" style="margin-top:6px;">
+              <button type="button" class="btn btn-secondary" id="btn-wiz-sync-intervals-init">Sync Recent Rides From Intervals.icu</button>
+            </div>
+          </div>
+          <p id="wiz-no-alt-note" class="hint hidden">Tip: Connect Intervals.icu in Step 2 or unzip your Strava archive above to import your rides.</p>
+        </div>
+
+        <div id="wiz-import-progress" class="progress-wrap hidden">
+          <div class="progress-track">
+            <div class="progress-fill" id="wiz-import-bar" style="width: 0%"></div>
+          </div>
+          <p class="progress-text" id="wiz-import-text">Preparing...</p>
+        </div>
+        <div class="status-msg" id="wiz-import-status"></div>
 
         <div class="wizard-footer">
           <button type="button" class="btn btn-ghost" id="btn-wiz-back-3">← Back</button>
           <div class="btn-group">
+            <span class="hint" id="wiz-step3-count-hint"></span>
             <button type="button" class="btn btn-ghost" id="btn-wiz-skip-3">Skip for now</button>
             <button type="button" class="btn btn-primary" id="btn-wiz-next-3">Continue →</button>
           </div>
@@ -206,12 +233,16 @@
           creating a personalized reference on what training actually works best for <em>you</em>.
         </p>
 
-        <div class="card-panel">
+        <!-- Primary In-App Generation -->
+        <div class="card-panel primary-option-card">
+          <div class="panel-head">
+            <div>
+              <h3>Option 1: Build Automatically Inside the App <span class="badge badge-req">Easiest</span></h3>
+              <p class="muted" id="wiz-playbook-rides-hint"></p>
+            </div>
+          </div>
           <div class="action-row">
             <button type="button" class="btn btn-primary" id="btn-wiz-gen-playbook">✨ Analyse Archive &amp; Build Playbook</button>
-            <button type="button" class="btn btn-secondary" id="btn-wiz-copy-playbook-prompt">📋 Copy Prompt</button>
-            <a class="btn btn-secondary" href="/api/web-bridge/archive-csv" download="cycling_archive.csv" title="Download compact CSV to attach in ChatGPT / Gemini / Claude web for Python code execution">⬇ Export CSV</a>
-            <span class="muted" id="wiz-playbook-rides-hint"></span>
           </div>
           <div id="wiz-playbook-spinner" class="spinner-row hidden">
             <span class="spinner" aria-hidden="true"></span>
@@ -219,6 +250,45 @@
           </div>
           <div class="status-msg" id="wiz-playbook-status"></div>
           <div id="wiz-playbook-preview" class="playbook-preview markdown-body hidden"></div>
+        </div>
+
+        <!-- Alternative: Use Your Favorite Web Chatbot with Best Reasoning Model -->
+        <div class="alt-panel">
+          <h3>Option 2: Use Your Favourite Web Chatbot (ChatGPT / Gemini / Claude)</h3>
+          <p class="muted" style="margin:3px 0 8px; font-size:12.5px;">
+            <strong>Why do this instead?</strong> If you already use ChatGPT Plus, Gemini Advanced, or Claude in your browser
+            (or are in Zero-Key Mode), you can run their <strong>strongest reasoning model with Python Code Interpreter</strong>
+            across every single ride in your CSV for an even deeper Playbook — then paste the result straight back here:
+          </p>
+          <ol class="step-checklist">
+            <li>
+              Download your ride CSV and copy the analysis prompt:
+              <span class="inline-actions">
+                <a class="btn btn-xs btn-secondary" href="/api/web-bridge/archive-csv" download="cycling_archive.csv">⬇ 1. Export CSV</a>
+                <button type="button" class="btn btn-xs btn-secondary" id="btn-wiz-copy-playbook-prompt">📋 2. Copy Prompt</button>
+              </span>
+            </li>
+            <li>
+              Open your chatbot, <strong>attach <code>cycling_archive.csv</code></strong>, paste the prompt, and send:
+              <span class="inline-actions">
+                <button type="button" class="btn btn-xs btn-ghost" data-open-url="https://gemini.google.com">Gemini ↗</button>
+                <button type="button" class="btn btn-xs btn-ghost" data-open-url="https://chatgpt.com">ChatGPT ↗</button>
+                <button type="button" class="btn btn-xs btn-ghost" data-open-url="https://claude.ai">Claude ↗</button>
+              </span>
+            </li>
+            <li>
+              Copy the chatbot's Playbook reply and paste it below to save it into the app:
+              <button type="button" class="btn btn-xs btn-secondary" id="btn-wiz-toggle-paste-pb" style="margin-left:6px;">📥 Paste Playbook Response</button>
+            </li>
+          </ol>
+
+          <div id="wiz-paste-pb-wrap" class="hidden" style="margin-top:10px;">
+            <textarea id="wiz-paste-pb-text" class="code-editor" rows="8" style="min-height:140px;" placeholder="Paste the Markdown Playbook generated by your chatbot here..."></textarea>
+            <div class="action-row" style="margin-top:8px;">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-wiz-save-pasted-pb">Save Pasted Playbook</button>
+              <span class="status-msg" id="wiz-paste-pb-status"></span>
+            </div>
+          </div>
         </div>
 
         <div class="wizard-footer">
@@ -539,13 +609,6 @@
                 <input type="password" id="set-openrouter-key" placeholder="Leave blank to keep saved key" autocomplete="off" />
                 <small class="hint" id="set-openrouter-masked"></small>
               </label>
-              <label class="field">
-                <span>Custom / Ollama Base URL &amp; Model</span>
-                <div class="input-with-btn" style="margin-top:0">
-                  <input type="text" id="set-custom-url" placeholder="http://localhost:11434/v1" />
-                  <input type="text" id="set-custom-model" placeholder="qwen3:14b" />
-                </div>
-              </label>
             </div>
 
             <h3 class="section-top">Intervals.icu Auto-Sync</h3>
@@ -583,10 +646,10 @@
           </form>
 
           <div class="card-panel section-spacer">
-            <h3>Import Additional Zwift Archive</h3>
-            <p class="muted">Import rides from an unzipped Zwift export folder (duplicates are automatically skipped).</p>
+            <h3>Import Additional Ride Archive (Strava or Zwift)</h3>
+            <p class="muted">Import rides from an unzipped Strava export folder or local Zwift Activities folder (duplicates are automatically skipped).</p>
             <div class="input-with-btn">
-              <input type="text" id="set-archive-path" placeholder="Select unzipped Zwift archive folder..." />
+              <input type="text" id="set-archive-path" placeholder="Select unzipped Strava archive or Zwift folder..." />
               <button type="button" class="btn btn-secondary" id="btn-set-browse-archive">Browse...</button>
               <button type="button" class="btn btn-primary" id="btn-set-import">Import</button>
             </div>

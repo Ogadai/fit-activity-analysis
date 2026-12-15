@@ -16,11 +16,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
-# Multi-provider AI catalog (free-tier friendly defaults + paid upgrades + zero-key mode)
+# Multi-provider AI catalog (tailored for non-technical friends: free options + zero-key web mode)
 AI_PROVIDERS: list[dict[str, Any]] = [
     {
         "id": "groq",
-        "name": "Groq (Free, No Credit Card — Recommended)",
+        "name": "Groq (Free, No Credit Card — Recommended to Start)",
         "short_name": "Groq",
         "requires_key": True,
         "key_field": "groq_api_key",
@@ -28,22 +28,25 @@ AI_PROVIDERS: list[dict[str, Any]] = [
         "signup_url": "https://console.groq.com/keys",
         "signup_label": "Get Free Groq Key ↗",
         "base_url": "https://api.groq.com/openai/v1",
-        "help": "Free signup with no credit card, blazing fast, and reliable tool calling (~100k+ tokens/day).",
+        "help": (
+            "Best completely free built-in chat option — quick signup with no credit card and very fast replies. "
+            "Pick GPT-OSS 120B for smartest coaching, Qwen 3.8 27B for balanced speed, or GPT-OSS 20B for the lightest free quota usage."
+        ),
         "models": [
             {
                 "id": "openai/gpt-oss-120b",
-                "label": "GPT-OSS 120B (Recommended — Free, Reasoning + Tools)",
-                "description": "Flagship 120B open-weight model on Groq (~500 tok/s, 131K ctx, tools & code interpreter)",
+                "label": "GPT-OSS 120B (Recommended — Smartest Free Coach)",
+                "description": "Best reasoning for training plans, ride analysis, and Zwift workouts on Groq's free tier.",
             },
             {
                 "id": "qwen/qwen3.8-27b",
                 "label": "Qwen 3.8 27B (Fast & Balanced — Free)",
-                "description": "131K context model with strong tool calling and structured JSON",
+                "description": "Strong, reliable all-rounder with fast responses and good tool use.",
             },
             {
                 "id": "openai/gpt-oss-20b",
-                "label": "GPT-OSS 20B (Ultra-Fast, Lightest Quota)",
-                "description": "~1,000 tok/s lightweight variant with minimal daily token usage",
+                "label": "GPT-OSS 20B (Ultra-Fast — Lightest Quota)",
+                "description": "Fastest replies and lowest token usage if you chat frequently on the free tier.",
             },
         ],
     },
@@ -57,27 +60,30 @@ AI_PROVIDERS: list[dict[str, Any]] = [
         "signup_url": "https://aistudio.google.com/apikey",
         "signup_label": "Get Gemini Key ↗",
         "base_url": "",
-        "help": "Free tier supports Gemini 4 Hydrogen & 3.5 Flash-Lite (1M context) with automatic retry/fallback. Pay-As-You-Go unlocks Neon/Carbon for pennies/month.",
+        "help": (
+            "Huge memory window (1M tokens) and runs live Python code when analysing your Playbook. "
+            "Hydrogen & Flash-Lite work on the free tier (can occasionally be busy); adding Pay-As-You-Go billing (~£1/month for personal use) unlocks Neon/Carbon with no busy limits."
+        ),
         "models": [
             {
                 "id": "gemini-4-hydrogen",
                 "label": "Gemini 4 Hydrogen (Recommended — Works on Free Tier)",
-                "description": "1M context, strong tool calling, works on Free Tier & PAYG",
+                "description": "Best free-tier Gemini model: huge 1M memory, accurate Zwift XML, and Python code execution for your Playbook.",
             },
             {
                 "id": "gemini-3.5-flash-lite",
                 "label": "Gemini 3.5 Flash-Lite (Free Tier — Highest Quota)",
-                "description": "Fastest, highest free-tier quota & automatic fallback model",
+                "description": "Fastest and highest free-tier allowance — great if Hydrogen feels busy.",
             },
             {
                 "id": "gemini-4-neon",
-                "label": "Gemini 4 Neon (Paid / Pay-As-You-Go)",
-                "description": "Frontier-level coaching intelligence with fast completion",
+                "label": "Gemini 4 Neon (Paid / Pay-As-You-Go — Top All-Rounder)",
+                "description": "Frontier coaching quality with fast replies (requires Google AI Studio Pay-As-You-Go billing).",
             },
             {
                 "id": "gemini-4-carbon",
-                "label": "Gemini 4 Carbon (Paid / Pay-As-You-Go)",
-                "description": "Strongest reasoning model for deep Playbook & plan analysis",
+                "label": "Gemini 4 Carbon (Paid / Pay-As-You-Go — Deepest Reasoning)",
+                "description": "Maximum analytical depth for complex plans and deep Playbook correlation analysis (Pay-As-You-Go).",
             },
         ],
     },
@@ -89,44 +95,28 @@ AI_PROVIDERS: list[dict[str, Any]] = [
         "key_field": "openrouter_api_key",
         "key_placeholder": "Paste your OpenRouter API key (starts with sk-or-...)",
         "signup_url": "https://openrouter.ai/keys",
-        "signup_label": "Get OpenRouter Key ↗",
+        "signup_label": "Get Free OpenRouter Key ↗",
         "base_url": "https://openrouter.ai/api/v1",
-        "help": "50 free requests/day with no card (1,000/day with a one-time $10 top-up). Use openrouter/free to auto-route around busy models.",
+        "help": (
+            "Good backup giving access to many rotating free models with one key (50 free requests/day, no card). "
+            "Choose the Free Auto-Router so it automatically switches if a free model gets busy."
+        ),
         "models": [
             {
                 "id": "openrouter/free",
                 "label": "OpenRouter Free Auto-Router (Recommended)",
-                "description": "Automatically selects an available free tool-capable model",
+                "description": "Automatically routes your chat to whichever free tool-capable model is available right now.",
             },
             {
                 "id": "nvidia/nemotron-3.5-lightning:free",
-                "label": "NVIDIA Nemotron 3.5 Lightning (Free, 1M ctx)",
-                "description": "Large context window with fast tool calling",
+                "label": "NVIDIA Nemotron 3.5 Lightning (Free, 1M Context)",
+                "description": "Large context window with fast tool calling when available.",
             },
             {
                 "id": "google/gemma-4-31b-it:free",
                 "label": "Gemma 4 31B Instruct (Free)",
-                "description": "Strong open-weight reasoning and structured output",
+                "description": "Capable open-weight model for clear coaching explanations.",
             },
-        ],
-    },
-    {
-        "id": "custom",
-        "name": "Custom OpenAI-Compatible (Ollama / LM Studio)",
-        "short_name": "Custom / Local",
-        "requires_key": False,
-        "key_field": "custom_api_key",
-        "key_placeholder": "Optional API key (leave blank for local Ollama)",
-        "signup_url": "",
-        "signup_label": "",
-        "base_url": "http://localhost:11434/v1",
-        "help": "Connect to a local Ollama or LM Studio server (100% free & offline) or any OpenAI-compatible API.",
-        "models": [
-            {
-                "id": "qwen3:14b",
-                "label": "Custom model (enter model name below)",
-                "description": "Any tool-capable model served by your local/custom endpoint",
-            }
         ],
     },
     {
@@ -139,7 +129,10 @@ AI_PROVIDERS: list[dict[str, Any]] = [
         "signup_url": "",
         "signup_label": "",
         "base_url": "",
-        "help": "Use the app's local database, Intervals.icu sync, Playbook prompt builder, and Zwift .zwo importer with free ChatGPT, Gemini, or Claude in your browser — $0 forever.",
+        "help": (
+            "No API keys needed at all! The app still syncs your rides, tracks fitness/eFTP, builds one-click coaching "
+            "briefs to paste into free ChatGPT, Gemini, or Claude in your browser, and imports Zwift workouts."
+        ),
         "models": [],
     },
 ]
