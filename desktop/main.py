@@ -152,7 +152,34 @@ def main() -> None:
                     return str(result[0])
                 return ""
 
+            def _native_save_file(
+                default_name: str = "cycling_archive.csv",
+                directory: str = "",
+                file_types: tuple[str, ...] = ("All files (*.*)",),
+            ) -> str:
+                win = window_ref.get("win")
+                if win is None:
+                    return ""
+                dialog_type = getattr(webview, "FileDialog", None)
+                save_mode = (
+                    dialog_type.SAVE if dialog_type is not None else getattr(webview, "SAVE_DIALOG", 30)
+                )
+                result = win.create_file_dialog(  # type: ignore[attr-defined]
+                    save_mode,
+                    directory=directory or str(Path.home() / "Downloads"),
+                    save_filename=default_name,
+                    file_types=file_types,
+                )
+                if isinstance(result, (list, tuple)):
+                    return str(result[0]) if result else ""
+                return str(result) if result else ""
+
             web_app.set_native_folder_picker(_native_pick_folder)
+            web_app.set_native_save_file_picker(_native_save_file)
+            try:
+                webview.settings["ALLOW_DOWNLOADS"] = True
+            except Exception:
+                pass
 
             win = webview.create_window(
                 title="AI Cycling Coach",

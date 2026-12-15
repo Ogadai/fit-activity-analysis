@@ -1259,12 +1259,23 @@
         </div>
         <p class="muted" style="margin:0; font-size:12.5px">${escHtml(w.description || "")}</p>
         <div class="action-row" style="margin-top:auto">
-          <a class="btn btn-sm btn-secondary" href="/api/workouts/${encodeURIComponent(w.filename)}" download>Download .zwo</a>
+          <button type="button" class="btn btn-sm btn-secondary js-export-zwo" data-filename="${escHtml(w.filename)}">Save .zwo Copy</button>
           <span class="muted" style="font-size:11px; margin-left:auto">${escHtml(w.filename)}</span>
         </div>
       </div>`
       )
       .join("");
+
+    grid.querySelectorAll(".js-export-zwo").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const res = await apiJson("/api/workouts/export", "POST", { filename: btn.dataset.filename });
+        if (res.saved) {
+          showToast(`Saved ${res.filename}!`);
+        } else if (res.error) {
+          setStatus($("#workouts-status"), res.error, "err");
+        }
+      });
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -1530,6 +1541,25 @@
       setWizardStep(4);
     });
     $("#btn-wiz-back-4").addEventListener("click", () => setWizardStep(3));
+    async function handleExportArchiveCsv(statusEl = null) {
+      if (statusEl) setStatus(statusEl, "Opening Save As dialog...");
+      const res = await apiJson("/api/web-bridge/export-csv", "POST", {});
+      if (res.cancelled) {
+        if (statusEl) setStatus(statusEl, "");
+        return;
+      }
+      if (res.saved) {
+        const msg = res.message || `Saved ${res.filename} to ${res.path}`;
+        if (statusEl) setStatus(statusEl, msg, "ok");
+        showToast(msg);
+      } else {
+        const err = res.error || "Could not export CSV.";
+        if (statusEl) setStatus(statusEl, err, "err");
+        else alert(err);
+      }
+    }
+
+    $("#btn-wiz-export-csv").addEventListener("click", () => handleExportArchiveCsv($("#wiz-playbook-status")));
     $("#btn-wiz-gen-playbook").addEventListener("click", () => triggerPlaybookGeneration("wizard"));
     $("#btn-wiz-copy-playbook-prompt").addEventListener("click", async () => {
       const st = $("#wiz-playbook-status");
@@ -1610,6 +1640,7 @@
     });
 
     // Playbook Actions
+    $("#btn-playbook-export-csv").addEventListener("click", () => handleExportArchiveCsv(null));
     $("#btn-playbook-regen").addEventListener("click", () => triggerPlaybookGeneration("main"));
     $("#btn-playbook-empty-gen").addEventListener("click", () => triggerPlaybookGeneration("main"));
     $("#btn-playbook-copy-prompt").addEventListener("click", async () => {

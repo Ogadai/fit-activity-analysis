@@ -37,14 +37,70 @@ from src import zwift_workout
 
 logger = logging.getLogger(__name__)
 
-# Optional native pywebview folder picker callback registered by desktop/main.py
+# Optional native pywebview dialog callbacks registered by desktop/main.py
 _NATIVE_FOLDER_PICKER: Any | None = None
+_NATIVE_SAVE_PICKER: Any | None = None
 
 
 def set_native_folder_picker(picker_fn: Any) -> None:
     """Register a native folder picker (e.g. pywebview window dialog)."""
     global _NATIVE_FOLDER_PICKER
     _NATIVE_FOLDER_PICKER = picker_fn
+
+
+def set_native_save_file_picker(picker_fn: Any) -> None:
+    """Register a native Save File As dialog (e.g. pywebview FileDialog.SAVE)."""
+    global _NATIVE_SAVE_PICKER
+    _NATIVE_SAVE_PICKER = picker_fn
+
+
+def _pick_save_file_sync(
+    default_name: str,
+    file_types: tuple[str, ...],
+    tk_filetypes: list[tuple[str, str]],
+) -> tuple[str, bool]:
+    """Open a native Save As dialog. Returns ``(chosen_path, cancelled)``."""
+    downloads_dir = Path.home() / "Downloads"
+    initial_dir = str(downloads_dir if downloads_dir.is_dir() else Path.home())
+
+    if _NATIVE_SAVE_PICKER is not None:
+        try:
+            chosen = _NATIVE_SAVE_PICKER(default_name, initial_dir, file_types)
+            return (str(chosen), not bool(chosen))
+        except Exception as exc:
+            logger.warning("Native pywebview Save dialog failed (%s); falling back.", exc)
+
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        selected = filedialog.asksaveasfilename(
+            title=f"Save {default_name}",
+            initialdir=initial_dir,
+            initialfile=default_name,
+            filetypes=tk_filetypes,
+        )
+        root.destroy()
+        return (str(selected or ""), not bool(selected))
+    except Exception:
+        # Headless fallback: save directly into Downloads
+        downloads_dir.mkdir(parents=True, exist_ok=True)
+        return (str(downloads_dir / default_name), False)
+
+
+def _reveal_in_explorer(file_path: Path) -> None:
+    """Reveal the saved file highlighted in Windows Explorer so it's ready to drag-and-drop."""
+    try:
+        if os.name == "nt":
+            subprocess.Popen(["explorer", "/select,", str(file_path.resolve())])
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -624,6 +680,38 @@ async def _api_paste_workout(request: Request) -> JSONResponse:
     return JSONResponse(res)
 
 
+async def _api_export_workout_dialog(request: Request) -> JSONResponse:
+    """Export a saved .zwo workout via a native Windows Save As dialog (works in pywebview)."""
+    body = await request.json()
+    filename = str(body.get("filename") or "").strip()
+    try:
+        rider_dir = zwift_workout.get_rider_workouts_dir(None)
+        safe_name = zwift_workout.sanitize_workout_filename(filename)
+    except ValueError as exc:
+        return JSONResponse({"saved": False, "error": str(exc)}, status_code=400)
+
+    src_path = (rider_dir / safe_name).resolve()
+    if rider_dir not in src_path.parents or not src_path.is_file():
+        return JSONResponse({"saved": False, "error": "Workout file not found."}, status_code=404)
+
+    chosen, cancelled = await asyncio.to_thread(
+        _pick_save_file_sync,
+        safe_name,
+        ("Zwift Workout (*.zwo)", "All files (*.*)"),
+        [("Zwift Workout", "*.zwo"), ("All files", "*.*")],
+    )
+    if cancelled or not chosen:
+        return JSONResponse({"saved": False, "cancelled": True})
+
+    dest = Path(chosen)
+    if dest.suffix.lower() != ".zwo":
+        dest = dest.with_suffix(".zwo")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(src_path.read_text(encoding="utf-8"), encoding="utf-8")
+    _reveal_in_explorer(dest)
+    return JSONResponse({"saved": True, "path": str(dest), "filename": dest.name})
+
+
 # --- Zero-Key Free Web Chat Bridge ---
 async def _api_web_bridge_coaching_brief(request: Request) -> JSONResponse:
     question = ""
@@ -655,13 +743,49 @@ async def _api_web_bridge_archive_csv(_request: Request) -> Response:
     csv_text = await asyncio.to_thread(playbook_generator.export_compact_rides_csv)
     if not csv_text:
         return JSONResponse(
-            {"error": "No rides in your local database yet. Import your Zwift archive or sync first."},
+            {"error": "No rides in your local database yet. Import your Strava/Zwift archive or sync first."},
             status_code=404,
         )
     return PlainTextResponse(
         csv_text,
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="cycling_archive.csv"'},
+    )
+
+
+async def _api_web_bridge_export_csv(_request: Request) -> JSONResponse:
+    """Save ``cycling_archive.csv`` via a native Windows Save As dialog & reveal it in Explorer."""
+    csv_text = await asyncio.to_thread(playbook_generator.export_compact_rides_csv)
+    if not csv_text:
+        return JSONResponse(
+            {"saved": False, "error": "No rides in your local database yet. Import your archive or sync first."},
+            status_code=400,
+        )
+
+    chosen, cancelled = await asyncio.to_thread(
+        _pick_save_file_sync,
+        "cycling_archive.csv",
+        ("CSV Files (*.csv)", "All files (*.*)"),
+        [("CSV Files", "*.csv"), ("All files", "*.*")],
+    )
+    if cancelled or not chosen:
+        return JSONResponse({"saved": False, "cancelled": True})
+
+    dest = Path(chosen)
+    if dest.suffix.lower() != ".csv":
+        dest = dest.with_suffix(".csv")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(csv_text, encoding="utf-8")
+    _reveal_in_explorer(dest)
+    row_count = max(0, len(csv_text.strip().splitlines()) - 1)
+    return JSONResponse(
+        {
+            "saved": True,
+            "path": str(dest),
+            "filename": dest.name,
+            "rows": row_count,
+            "message": f"Saved {dest.name} ({row_count} rides) to {dest.parent}",
+        }
     )
 
 
@@ -755,6 +879,7 @@ def create_desktop_app() -> Starlette:
         Route("/api/web-bridge/coaching-brief", _api_web_bridge_coaching_brief, methods=["POST"]),
         Route("/api/web-bridge/playbook-prompt", _api_web_bridge_playbook_prompt, methods=["GET"]),
         Route("/api/web-bridge/archive-csv", _api_web_bridge_archive_csv, methods=["GET"]),
+        Route("/api/web-bridge/export-csv", _api_web_bridge_export_csv, methods=["POST"]),
         Route("/api/zwift/detect", _api_zwift_detect, methods=["GET"]),
         Route("/api/system/pick-folder", _api_pick_folder, methods=["POST"]),
         Route("/api/system/open-folder", _api_open_folder, methods=["POST"]),
@@ -773,6 +898,7 @@ def create_desktop_app() -> Starlette:
         Route("/api/workouts", _api_list_workouts, methods=["GET"]),
         Route("/api/workouts/sync-zwift", _api_sync_workouts_zwift, methods=["POST"]),
         Route("/api/workouts/paste", _api_paste_workout, methods=["POST"]),
+        Route("/api/workouts/export", _api_export_workout_dialog, methods=["POST"]),
         Route("/api/workouts/{filename}", _api_download_workout, methods=["GET"]),
         Route("/api/chats", _api_list_chats, methods=["GET"]),
         Route("/api/chats", _api_create_chat, methods=["POST"]),

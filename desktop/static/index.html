@@ -264,7 +264,7 @@
             <li>
               Download your ride CSV and copy the analysis prompt:
               <span class="inline-actions">
-                <a class="btn btn-xs btn-secondary" href="/api/web-bridge/archive-csv" download="cycling_archive.csv">⬇ 1. Export CSV</a>
+                <button type="button" class="btn btn-xs btn-secondary" id="btn-wiz-export-csv">⬇ 1. Export CSV</button>
                 <button type="button" class="btn btn-xs btn-secondary" id="btn-wiz-copy-playbook-prompt">📋 2. Copy Prompt</button>
               </span>
             </li>
@@ -419,7 +419,7 @@
               <p class="muted" id="playbook-meta">Empirical correlation analysis of what training actually makes you faster.</p>
             </div>
             <div class="btn-group">
-              <a class="btn btn-secondary" href="/api/web-bridge/archive-csv" download="cycling_archive.csv" title="Download your ride archive CSV to attach in ChatGPT, Gemini, or Claude web with Code Interpreter">⬇ Export CSV</a>
+              <button type="button" class="btn btn-secondary" id="btn-playbook-export-csv" title="Save your ride archive CSV to attach in ChatGPT, Gemini, or Claude web with Code Interpreter">⬇ Export CSV</button>
               <button type="button" class="btn btn-secondary" id="btn-playbook-copy-prompt" title="Copy the correlation dossier &amp; prompt to paste into free ChatGPT/Gemini/Claude web">📋 Copy Prompt</button>
               <button type="button" class="btn btn-secondary" id="btn-playbook-edit">Edit / Paste</button>
               <button type="button" class="btn btn-primary" id="btn-playbook-regen">✨ Regenerate From Archive</button>
