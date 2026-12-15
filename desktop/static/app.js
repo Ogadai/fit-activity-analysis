@@ -193,13 +193,63 @@
     selectEl.innerHTML = models
       .map((m) => `<option value="${escHtml(m.id)}">${escHtml(m.label)}</option>`)
       .join("");
-    if (selectedId) selectEl.value = selectedId;
+    if (selectedId && models.some((m) => m.id === selectedId)) {
+      selectEl.value = selectedId;
+    } else if (models.length) {
+      selectEl.value = models[0].id;
+    }
   }
 
-  function modelFriendlyName(modelId) {
-    const list = state.settings?.available_models || [];
-    const hit = list.find((m) => m.id === modelId);
-    return hit ? hit.label.replace(/\s*\(.*\)$/, "") : modelId || "Gemini 4";
+  function getProviderDef(providerId) {
+    const list = state.settings?.ai_providers || [];
+    return list.find((p) => p.id === providerId) || list[0] || null;
+  }
+
+  function populateProviderSelect(selectEl, selectedId) {
+    const list = state.settings?.ai_providers || [];
+    if (!selectEl || !list.length) return;
+    selectEl.innerHTML = list
+      .map((p) => `<option value="${escHtml(p.id)}">${escHtml(p.name)}</option>`)
+      .join("");
+    if (selectedId && list.some((p) => p.id === selectedId)) {
+      selectEl.value = selectedId;
+    }
+  }
+
+  function activeProviderBadgeText() {
+    const s = state.settings || {};
+    const p = getProviderDef(s.ai_provider);
+    if (!p) return "AI Coach";
+    if (p.id === "web_only") return "Free Web Chat Mode";
+    const model = s.ai_model || "";
+    const shortModel = model.replace(/^openai\//, "").replace(/:free$/, "");
+    return `${p.short_name}${shortModel ? " · " + shortModel : ""}`;
+  }
+
+  async function copyToClipboard(text, toastMsg = "Copied to clipboard!") {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+    showToast(toastMsg);
+  }
+
+  function showToast(msg) {
+    const existing = document.querySelector(".toast-banner");
+    if (existing) existing.remove();
+    const div = document.createElement("div");
+    div.className = "toast-banner";
+    div.textContent = msg;
+    document.body.appendChild(div);
+    setTimeout(() => div.remove(), 3200);
   }
 
   // -------------------------------------------------------------------------
@@ -257,7 +307,7 @@
     $("#sidebar-athlete-name").textContent = state.settings?.athlete_name
       ? `${state.settings.athlete_name}'s Coach`
       : "Personal AI Coach";
-    $("#topbar-model").textContent = modelFriendlyName(state.settings?.gemini_model);
+    $("#topbar-model").textContent = activeProviderBadgeText();
 
     renderSessionList();
     if (!state.activeSessionId) {
@@ -273,6 +323,47 @@
   // -------------------------------------------------------------------------
   // Setup Wizard
   // -------------------------------------------------------------------------
+  function updateWizardProviderUI(providerId) {
+    const s = state.settings || {};
+    const p = getProviderDef(providerId);
+    if (!p) return;
+
+    $("#wiz-provider-help").textContent = p.help || "";
+    const signupBtn = $("#btn-wiz-provider-signup");
+    if (p.signup_url) {
+      signupBtn.textContent = p.signup_label || "Get Key ↗";
+      signupBtn.dataset.signupUrl = p.signup_url;
+      signupBtn.classList.remove("hidden");
+    } else {
+      signupBtn.classList.add("hidden");
+    }
+
+    const isWebOnly = p.id === "web_only";
+    const isCustom = p.id === "custom";
+    $("#wiz-model-wrap").classList.toggle("hidden", isWebOnly || isCustom);
+    $("#wiz-custom-fields").classList.toggle("hidden", !isCustom);
+    $("#wiz-key-row").classList.toggle("hidden", isWebOnly);
+    $("#wiz-webonly-note").classList.toggle("hidden", !isWebOnly);
+
+    if (!isWebOnly && !isCustom) {
+      const preselect = s.ai_provider === p.id ? s.ai_model : "";
+      populateModelSelect($("#wiz-model"), p.models || [], preselect);
+    }
+    if (isCustom) {
+      $("#wiz-custom-url").value = s.custom_base_url || p.base_url || "http://localhost:11434/v1";
+      $("#wiz-custom-model").value = s.custom_model || "qwen3:14b";
+    }
+
+    const keyInput = $("#wiz-ai-key");
+    keyInput.value = "";
+    const hasSaved = p.key_field ? Boolean(s[`has_${p.key_field}`]) : false;
+    const masked = p.key_field ? s[`${p.key_field}_masked`] : "";
+    keyInput.placeholder = hasSaved
+      ? `Saved (${masked}) — leave blank to keep`
+      : (p.key_placeholder || "Paste API key...");
+    setStatus($("#wiz-ai-status"), "");
+  }
+
   function hydrateWizardFields() {
     const s = state.settings || {};
     const z = state.zwiftEnv || {};
@@ -281,11 +372,9 @@
     $("#wiz-max-hr").value = s.max_hr || 185;
     $("#wiz-ftp").value = s.ftp || 200;
 
-    populateModelSelect($("#wiz-model"), s.available_models, s.gemini_model);
+    populateProviderSelect($("#wiz-provider"), s.ai_provider || "groq");
+    updateWizardProviderUI($("#wiz-provider").value);
 
-    if (s.has_gemini_api_key) {
-      $("#wiz-gemini-key").placeholder = `Saved (${s.gemini_api_key_masked}) — leave blank to keep`;
-    }
     if (s.has_intervals_api_key) {
       $("#wiz-intervals-key").placeholder = `Saved (${s.intervals_api_key_masked}) — leave blank to keep`;
     }
@@ -397,21 +486,41 @@
   }
 
   async function saveWizardStep2() {
-    const gKey = $("#wiz-gemini-key").value.trim();
+    const provId = $("#wiz-provider").value;
+    const p = getProviderDef(provId);
+    const keyVal = $("#wiz-ai-key").value.trim();
     const iKey = $("#wiz-intervals-key").value.trim();
-    const model = $("#wiz-model").value;
+    const hasSaved = p?.key_field ? Boolean(state.settings?.[`has_${p.key_field}`]) : false;
 
-    if (!gKey && !state.settings?.has_gemini_api_key) {
-      setStatus($("#wiz-gemini-status"), "A Gemini API key is required so your coach can reply.", "err");
+    if (p?.requires_key && !keyVal && !hasSaved) {
+      setStatus(
+        $("#wiz-ai-status"),
+        `Paste your ${p.short_name} API key — or switch to "Free Web Chat Mode" for zero-key setup.`,
+        "err"
+      );
       return;
     }
 
+    const modelVal =
+      provId === "custom"
+        ? ($("#wiz-custom-model").value.trim() || "qwen3:14b")
+        : provId === "web_only"
+          ? ""
+          : $("#wiz-model").value;
+
     const payload = {
-      gemini_model: model,
-      playbook_model: model,
-      gemini_api_key: gKey || "__KEEP__",
+      ai_provider: provId,
+      ai_model: modelVal,
       intervals_api_key: iKey || "__KEEP__",
     };
+    if (p?.key_field) {
+      payload[p.key_field] = keyVal || "__KEEP__";
+    }
+    if (provId === "custom") {
+      payload.custom_base_url = $("#wiz-custom-url").value.trim() || "http://localhost:11434/v1";
+      payload.custom_model = modelVal;
+    }
+
     const res = await apiJson("/api/settings", "POST", payload);
     state.settings = res.settings;
     setWizardStep(3);
@@ -675,6 +784,32 @@
 
   function renderChatWelcome() {
     const name = state.settings?.athlete_name ? `, ${escHtml(state.settings.athlete_name)}` : "";
+    if (state.settings?.ai_provider === "web_only") {
+      return `
+        <div class="web-bridge-card">
+          <h2>Free Web Chat Mode${name} 📋</h2>
+          <p class="muted">
+            You're running in <strong>Zero-API-Key Mode</strong> ($0 forever). Type your question below,
+            click <strong>Copy Coaching Brief</strong>, and paste it straight into free ChatGPT, Gemini, or Claude!
+          </p>
+          <label class="field" style="margin-top:12px;">
+            <span>What do you want to ask your coach?</span>
+            <input type="text" id="web-bridge-q" value="What cycling session should I do today? Give exact target watts, HR caps, and expected TSS." />
+          </label>
+          <label class="field checkbox-field" style="margin-top:10px;">
+            <input type="checkbox" id="web-bridge-zwo" />
+            <span>Include Zwift <code>.zwo</code> XML instructions (so you can paste the workout into the Zwift Workouts tab)</span>
+          </label>
+          <div class="action-row">
+            <button type="button" class="btn btn-primary" id="btn-web-bridge-copy">📋 Copy Coaching Brief</button>
+            <button type="button" class="btn btn-secondary" data-webchat-url="https://gemini.google.com">Open Gemini Web ↗</button>
+            <button type="button" class="btn btn-secondary" data-webchat-url="https://chatgpt.com">Open ChatGPT ↗</button>
+            <button type="button" class="btn btn-secondary" data-webchat-url="https://claude.ai">Open Claude ↗</button>
+          </div>
+          <p class="hint" style="margin-top:14px;">Want built-in live chat instead? Add a free no-card <strong>Groq</strong> or <strong>Gemini</strong> key anytime in Settings.</p>
+        </div>`;
+    }
+
     return `
       <div class="chat-welcome">
         <h2>Ready to ride${name}?</h2>
@@ -705,11 +840,28 @@
 
   function renderChatMessages(messages) {
     const box = $("#chat-messages");
-    if (!messages || messages.length === 0) {
+    if (!messages || messages.length === 0 || state.settings?.ai_provider === "web_only") {
       box.innerHTML = renderChatWelcome();
       box.querySelectorAll("[data-prompt]").forEach((btn) => {
         btn.addEventListener("click", () => sendChatPrompt(btn.dataset.prompt));
       });
+      box.querySelectorAll("[data-webchat-url]").forEach((btn) => {
+        btn.addEventListener("click", () =>
+          apiJson("/api/system/open-url", "POST", { url: btn.dataset.webchatUrl })
+        );
+      });
+      const copyBtn = $("#btn-web-bridge-copy");
+      if (copyBtn) {
+        copyBtn.addEventListener("click", async () => {
+          const res = await apiJson("/api/web-bridge/coaching-brief", "POST", {
+            question: $("#web-bridge-q")?.value || "",
+            include_zwift_guide: Boolean($("#web-bridge-zwo")?.checked),
+          });
+          if (res.prompt) {
+            await copyToClipboard(res.prompt, "Coaching Brief copied — paste it into your free web chat!");
+          }
+        });
+      }
       return;
     }
 
@@ -818,7 +970,14 @@
               continue;
             }
 
-            if (ev.type === "tool_start") {
+            if (ev.type === "status") {
+              assistantUi.toolsDiv.classList.remove("hidden");
+              const chip = document.createElement("span");
+              chip.className = "tool-chip running";
+              chip.textContent = `🔄 ${ev.message || "Retrying..."}`;
+              assistantUi.toolsDiv.appendChild(chip);
+              box.scrollTop = box.scrollHeight;
+            } else if (ev.type === "tool_start") {
               assistantUi.toolsDiv.classList.remove("hidden");
               const chip = document.createElement("span");
               chip.className = "tool-chip running";
@@ -1143,6 +1302,18 @@
   // -------------------------------------------------------------------------
   // Settings View
   // -------------------------------------------------------------------------
+  function updateSettingsProviderModels(providerId) {
+    const s = state.settings || {};
+    const p = getProviderDef(providerId);
+    const isWebOnly = p?.id === "web_only";
+    const isCustom = p?.id === "custom";
+    $("#set-model-wrap").classList.toggle("hidden", isWebOnly || isCustom);
+    if (p && !isWebOnly && !isCustom) {
+      const preselect = s.ai_provider === p.id ? s.ai_model : "";
+      populateModelSelect($("#set-model"), p.models || [], preselect);
+    }
+  }
+
   function loadSettingsView() {
     const s = state.settings || {};
     $("#settings-data-dir").textContent = `Local data folder: ${s.data_dir || ""}`;
@@ -1150,11 +1321,21 @@
     $("#set-weight").value = s.weight_kg || 75;
     $("#set-max-hr").value = s.max_hr || 185;
     $("#set-ftp").value = s.ftp || 200;
+
+    populateProviderSelect($("#set-provider"), s.ai_provider || "groq");
+    updateSettingsProviderModels($("#set-provider").value);
+
+    $("#set-groq-key").value = "";
     $("#set-gemini-key").value = "";
+    $("#set-openrouter-key").value = "";
     $("#set-intervals-key").value = "";
-    $("#set-gemini-masked").textContent = s.has_gemini_api_key ? `Currently saved: ${s.gemini_api_key_masked}` : "Not set";
-    $("#set-intervals-masked").textContent = s.has_intervals_api_key ? `Currently saved: ${s.intervals_api_key_masked}` : "Not set";
-    populateModelSelect($("#set-model"), s.available_models, s.gemini_model);
+    $("#set-groq-masked").textContent = s.has_groq_api_key ? `Saved: ${s.groq_api_key_masked}` : "Not set";
+    $("#set-gemini-masked").textContent = s.has_gemini_api_key ? `Saved: ${s.gemini_api_key_masked}` : "Not set";
+    $("#set-openrouter-masked").textContent = s.has_openrouter_api_key ? `Saved: ${s.openrouter_api_key_masked}` : "Not set";
+    $("#set-intervals-masked").textContent = s.has_intervals_api_key ? `Saved: ${s.intervals_api_key_masked}` : "Not set";
+    $("#set-custom-url").value = s.custom_base_url || "http://localhost:11434/v1";
+    $("#set-custom-model").value = s.custom_model || "qwen3:14b";
+
     $("#set-auto-sync").checked = Boolean(s.auto_sync_on_startup);
     $("#set-zwift-id").value = s.zwift_id || "";
     $("#set-zwift-dir").value = s.zwift_workouts_dir || "";
@@ -1190,12 +1371,22 @@
     $("#btn-wiz-back-2").addEventListener("click", () => setWizardStep(1));
     $("#btn-wiz-next-2").addEventListener("click", saveWizardStep2);
 
-    $("#btn-wiz-test-gemini").addEventListener("click", async () => {
-      const status = $("#wiz-gemini-status");
-      setStatus(status, "Testing Gemini API key...");
-      const res = await apiJson("/api/test/gemini", "POST", {
-        api_key: $("#wiz-gemini-key").value.trim() || "__KEEP__",
-        model: $("#wiz-model").value,
+    $("#wiz-provider").addEventListener("change", (ev) => updateWizardProviderUI(ev.target.value));
+    $("#btn-wiz-provider-signup").addEventListener("click", (ev) => {
+      const url = ev.currentTarget.dataset.signupUrl;
+      if (url) apiJson("/api/system/open-url", "POST", { url });
+    });
+
+    $("#btn-wiz-test-ai").addEventListener("click", async () => {
+      const status = $("#wiz-ai-status");
+      const provId = $("#wiz-provider").value;
+      const modelVal = provId === "custom" ? $("#wiz-custom-model").value.trim() : $("#wiz-model").value;
+      setStatus(status, "Testing connection...");
+      const res = await apiJson("/api/test/provider", "POST", {
+        provider: provId,
+        api_key: $("#wiz-ai-key").value.trim() || "__KEEP__",
+        model: modelVal,
+        base_url: provId === "custom" ? $("#wiz-custom-url").value.trim() : "",
       });
       setStatus(status, res.ok ? res.message : res.error, res.ok ? "ok" : "err");
     });
@@ -1265,6 +1456,23 @@
     $("#btn-wiz-next-3").addEventListener("click", () => setWizardStep(4));
     $("#btn-wiz-back-4").addEventListener("click", () => setWizardStep(3));
     $("#btn-wiz-gen-playbook").addEventListener("click", () => triggerPlaybookGeneration("wizard"));
+    $("#btn-wiz-copy-playbook-prompt").addEventListener("click", async () => {
+      const st = $("#wiz-playbook-status");
+      const res = await apiGet("/api/web-bridge/playbook-prompt");
+      if (res.error) {
+        setStatus(st, res.error, "err");
+        return;
+      }
+      await copyToClipboard(
+        res.prompt,
+        `Playbook analysis prompt copied (${res.rides_analyzed} rides)! Paste it into free Gemini/ChatGPT, then paste the result in My Playbook → Edit.`
+      );
+      setStatus(
+        st,
+        `Copied correlation prompt (${res.rides_analyzed} rides, ${res.blocks_analyzed} blocks). Paste into free web chat, then paste the output into My Playbook → Edit.`,
+        "ok"
+      );
+    });
     $("#btn-wiz-finish").addEventListener("click", async () => {
       const res = await apiJson("/api/settings", "POST", { setup_complete: true });
       state.settings = res.settings;
@@ -1280,6 +1488,15 @@
     });
     $("#btn-new-chat").addEventListener("click", createNewChat);
     $("#btn-theme-toggle").addEventListener("click", toggleTheme);
+    $("#btn-copy-web-brief").addEventListener("click", async () => {
+      const res = await apiJson("/api/web-bridge/coaching-brief", "POST", {
+        question: $("#chat-input")?.value.trim() || "",
+        include_zwift_guide: false,
+      });
+      if (res.prompt) {
+        await copyToClipboard(res.prompt, "Live Coaching Brief copied — paste into ChatGPT, Gemini, or Claude!");
+      }
+    });
     $("#btn-sync-now").addEventListener("click", triggerManualSync);
     $("#btn-rides-sync").addEventListener("click", triggerManualSync);
 
@@ -1300,6 +1517,17 @@
     // Playbook Actions
     $("#btn-playbook-regen").addEventListener("click", () => triggerPlaybookGeneration("main"));
     $("#btn-playbook-empty-gen").addEventListener("click", () => triggerPlaybookGeneration("main"));
+    $("#btn-playbook-copy-prompt").addEventListener("click", async () => {
+      const res = await apiGet("/api/web-bridge/playbook-prompt");
+      if (res.error) {
+        alert(res.error);
+        return;
+      }
+      await copyToClipboard(
+        res.prompt,
+        `Playbook prompt copied (${res.rides_analyzed} rides)! Paste into free web chat, then click Edit / Paste here.`
+      );
+    });
     $("#btn-playbook-edit").addEventListener("click", () => {
       $("#playbook-editor").value = state.playbookMarkdown;
       $("#playbook-reader").classList.add("hidden");
@@ -1320,6 +1548,31 @@
     $("#btn-ask-workout").addEventListener("click", async () => {
       await createNewChat();
       sendChatPrompt("Design a fun, engaging 55-minute Zwift workout tailored to my current form and Playbook, with motivating in-ride messages, and save the .zwo file.");
+    });
+    $("#btn-toggle-paste-zwo").addEventListener("click", () => {
+      $("#paste-zwo-panel").classList.toggle("hidden");
+      setStatus($("#paste-zwo-status"), "");
+    });
+    $("#btn-cancel-paste-zwo").addEventListener("click", () => {
+      $("#paste-zwo-panel").classList.add("hidden");
+    });
+    $("#btn-save-pasted-zwo").addEventListener("click", async () => {
+      const st = $("#paste-zwo-status");
+      setStatus(st, "Validating & saving .zwo...");
+      const res = await apiJson("/api/workouts/paste", "POST", {
+        filename: $("#paste-zwo-filename").value.trim(),
+        zwo_xml: $("#paste-zwo-xml").value,
+      });
+      if (res.saved) {
+        const extra = res.synced_to_zwift ? ` and copied straight to Zwift!` : "!";
+        setStatus(st, `Saved ${res.filename}${extra}`, "ok");
+        $("#paste-zwo-xml").value = "";
+        $("#paste-zwo-filename").value = "";
+        await loadWorkoutsView();
+      } else {
+        const errs = (res.errors || [res.error || "Invalid .zwo XML"]).join(" · ");
+        setStatus(st, `Validation error: ${errs}`, "err");
+      }
     });
     $("#btn-open-zwift-folder").addEventListener("click", () =>
       apiJson("/api/system/open-folder", "POST", { target: "zwift" })
@@ -1354,20 +1607,28 @@
         $("#set-import-status")
       )
     );
+    $("#set-provider").addEventListener("change", (ev) => updateSettingsProviderModels(ev.target.value));
     $("#settings-form").addEventListener("submit", async (ev) => {
       ev.preventDefault();
-      const gKey = $("#set-gemini-key").value.trim();
-      const iKey = $("#set-intervals-key").value.trim();
-      const model = $("#set-model").value;
+      const provId = $("#set-provider").value;
+      const customUrl = $("#set-custom-url").value.trim() || "http://localhost:11434/v1";
+      const customModel = $("#set-custom-model").value.trim() || "qwen3:14b";
+      const activeModel =
+        provId === "custom" ? customModel : provId === "web_only" ? "" : $("#set-model").value;
+
       const res = await apiJson("/api/settings", "POST", {
         athlete_name: $("#set-name").value.trim(),
         weight_kg: parseFloat($("#set-weight").value) || 75,
         max_hr: parseInt($("#set-max-hr").value, 10) || 185,
         ftp: parseInt($("#set-ftp").value, 10) || 200,
-        gemini_api_key: gKey || "__KEEP__",
-        intervals_api_key: iKey || "__KEEP__",
-        gemini_model: model,
-        playbook_model: model,
+        ai_provider: provId,
+        ai_model: activeModel,
+        groq_api_key: $("#set-groq-key").value.trim() || "__KEEP__",
+        gemini_api_key: $("#set-gemini-key").value.trim() || "__KEEP__",
+        openrouter_api_key: $("#set-openrouter-key").value.trim() || "__KEEP__",
+        custom_base_url: customUrl,
+        custom_model: customModel,
+        intervals_api_key: $("#set-intervals-key").value.trim() || "__KEEP__",
         auto_sync_on_startup: $("#set-auto-sync").checked,
         zwift_id: $("#set-zwift-id").value.trim(),
         zwift_workouts_dir: $("#set-zwift-dir").value.trim(),
@@ -1376,7 +1637,7 @@
       $("#sidebar-athlete-name").textContent = state.settings.athlete_name
         ? `${state.settings.athlete_name}'s Coach`
         : "Personal AI Coach";
-      $("#topbar-model").textContent = modelFriendlyName(state.settings.gemini_model);
+      $("#topbar-model").textContent = activeProviderBadgeText();
       loadSettingsView();
       setStatus($("#settings-save-status"), "Settings saved!", "ok");
       refreshLightState();

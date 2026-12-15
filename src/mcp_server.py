@@ -25,17 +25,18 @@ mcp = FastMCP(
     "StravaCyclingCoach",
     instructions=(
         "Whenever the user asks for cycling or Zwift training advice, session recommendations, "
-        "training plans, or recovery guidance, ALWAYS call get_training_playbook(), "
-        "get_current_readiness(), get_recent_activities(days=10), get_training_plan(), and "
-        "get_athlete_notes() first. Base all target wattages on the rolling effective_ftp and "
-        "heart rate caps on effective_max_hr, and respect any active training plan and athlete "
-        "notes/constraints (such as available days, injuries, travel, or goals). "
+        "training plans, or recovery guidance, ALWAYS call get_coaching_brief(days=10) first "
+        "(a single bundled call that returns playbook, readiness/CTL/ATL/TSB/eFTP, recent "
+        "activities with timeline summaries, active training plan, and athlete notes). "
+        "Base all target wattages on the rolling effective_ftp and heart rate caps on "
+        "effective_max_hr, and respect any active training plan and athlete notes/constraints "
+        "(such as available days, injuries, travel, or goals). "
         "Whenever the user shares schedule constraints, availability changes, injuries, upcoming "
         "events, or preferences for future sessions (e.g. 'I can only work out on Mondays and "
         "Tuesdays at the moment'), call save_athlete_note() (or update_athlete_note() if "
         "updating/replacing an existing note) so it is persisted in the database for future chats. "
         "Whenever the user asks about how a specific race or ride progressed, check the "
-        "`timeline_summary` returned by get_recent_activities() or call "
+        "`timeline_summary` returned by get_coaching_brief() / get_recent_activities() or call "
         "get_activity_timeline(activity_id) for the full segment-by-segment breakdown of climbs, "
         "efforts, power, and heart rate. "
         "Whenever you create or revise a training plan, call save_training_plan() (or "
@@ -78,12 +79,7 @@ def daily_coaching_check(
     """
     return f"""You are acting as my personal AI cycling coach.
 
-Before answering my question, you MUST call these MCP tools:
-1. `get_training_playbook()` — to review my historical responder profile, effective training patterns, and schedule preferences.
-2. `get_current_readiness()` — to check my rolling 90-day FTP, 365-day Max HR, CTL (fitness), ATL (fatigue), TSB (form), and 7-day zone totals.
-3. `get_recent_activities(days=10)` — to see my recent sessions, intensity factor, aerobic decoupling, and HIIT surges.
-4. `get_training_plan()` — to check my active training plan and where today fits into it.
-5. `get_athlete_notes()` — to check any saved schedule constraints, availability, injuries, or preferences.
+Before answering my question, you MUST call `get_coaching_brief(days=10)` (a single bundled tool call that loads my personal training playbook, rolling 90-day FTP / 365-day Max HR / CTL / ATL / TSB readiness, last 10 days of rides with timeline summaries, active training plan, and saved athlete notes).
 
 Athlete context for today:
 - Question / Goal: {question}
@@ -109,7 +105,7 @@ def create_zwift_workout(
     return f"""You are acting as my personal AI cycling coach and Zwift workout designer.
 
 Before creating the workout, you MUST call these MCP tools:
-1. `get_training_playbook()`, `get_current_readiness()`, `get_recent_activities(days=10)`, `get_training_plan()`, and `get_athlete_notes()` — to tailor the workout to my current form, rolling FTP, and constraints.
+1. `get_coaching_brief(days=10)` — to load my personal playbook, current readiness/form, rolling FTP, recent rides, active training plan, and constraints in one call.
 2. `get_zwift_workout_guide()` — to check the exact `.zwo` XML format, valid tags, attributes, and constraints.
 
 Workout request:
@@ -199,6 +195,80 @@ def playbook_resource() -> str:
 def get_training_playbook() -> str:
     """Return the user's personal training playbook (playbook.md) with historical findings."""
     return _load_playbook()
+
+
+def _compact_activity_for_brief(act: dict[str, Any]) -> dict[str, Any]:
+    """Return a token-efficient coaching summary of an activity row."""
+    moving_sec = act.get("Moving Time") or act.get("Elapsed Time") or 0
+    try:
+        duration_min = round(float(moving_sec) / 60.0, 1)
+    except (TypeError, ValueError):
+        duration_min = None
+
+    compact = {
+        "activity_id": act.get("Activity ID"),
+        "date": act.get("activity_date_iso") or act.get("Activity Date"),
+        "name": act.get("Activity Name"),
+        "type": act.get("Activity Type"),
+        "duration_min": duration_min,
+        "distance_km": act.get("Distance"),
+        "elevation_m": act.get("Elevation Gain"),
+        "avg_watts": act.get("Average Watts"),
+        "normalized_power": act.get("normalized_power"),
+        "intensity_factor": act.get("intensity_factor"),
+        "variability_index": act.get("variability_index"),
+        "tss": act.get("tss"),
+        "avg_hr": act.get("Average Heart Rate"),
+        "max_hr": act.get("Max Heart Rate"),
+        "pwr_zones_pct": {
+            "z1": act.get("pwr_z1_pct"),
+            "z2": act.get("pwr_z2_pct"),
+            "z3": act.get("pwr_z3_pct"),
+            "z4": act.get("pwr_z4_pct"),
+            "z5_plus": act.get("pwr_z5_plus_pct"),
+        },
+        "peak_1m_w": act.get("peak_1m_w"),
+        "peak_5m_w": act.get("peak_5m_w"),
+        "peak_20m_w": act.get("peak_20m_w"),
+        "hiit_surges": act.get("hiit_surges_count"),
+        "decoupling_pct": act.get("aerobic_decoupling_pct"),
+        "climbing_pct": act.get("climbing_time_pct"),
+        "effective_ftp": act.get("effective_ftp"),
+        "effective_max_hr": act.get("effective_max_hr"),
+        "timeline_summary": act.get("timeline_summary"),
+    }
+    return {k: v for k, v in compact.items() if v is not None}
+
+
+@mcp.tool()
+def get_coaching_brief(
+    days: int = 10,
+    include_playbook: bool = True,
+    include_timeline: bool = True,
+) -> dict[str, Any]:
+    """
+    Bundled one-shot coaching context loader. Replaces calling get_training_playbook(),
+    get_current_readiness(), get_recent_activities(), get_training_plan(), and
+    get_athlete_notes() separately — reducing latency, token overhead, and API rate-limit pressure.
+    """
+    clamped_days = max(1, min(int(days), 60))
+    readiness = get_current_readiness()
+    recent = get_recent_activities(days=clamped_days, include_timeline=include_timeline)
+    active_plan = db.get_active_training_plan()
+    notes = db.get_athlete_notes(active_only=True, include_expired=False)
+
+    result: dict[str, Any] = {
+        "as_of_date": readiness["as_of_date"],
+        "readiness": readiness,
+        "recent_activities_days": clamped_days,
+        "recent_activities_count": recent["count"],
+        "recent_activities": [_compact_activity_for_brief(a) for a in recent["activities"]],
+        "active_training_plan": active_plan,
+        "athlete_notes": notes,
+    }
+    if include_playbook:
+        result["playbook"] = _load_playbook()
+    return result
 
 
 @mcp.tool()

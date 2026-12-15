@@ -16,31 +16,141 @@ import sys
 from pathlib import Path
 from typing import Any
 
-# Available Gemini models (current generation only — never legacy 2.5/2.0/1.5)
-AVAILABLE_MODELS: list[dict[str, str]] = [
+# Multi-provider AI catalog (free-tier friendly defaults + paid upgrades + zero-key mode)
+AI_PROVIDERS: list[dict[str, Any]] = [
     {
-        "id": "gemini-4-neon",
-        "label": "Gemini 4 Neon (Recommended)",
-        "description": "Frontier-level coaching intelligence with fast responses",
+        "id": "groq",
+        "name": "Groq (Free, No Credit Card — Recommended)",
+        "short_name": "Groq",
+        "requires_key": True,
+        "key_field": "groq_api_key",
+        "key_placeholder": "Paste your Groq API key (starts with gsk_...)",
+        "signup_url": "https://console.groq.com/keys",
+        "signup_label": "Get Free Groq Key ↗",
+        "base_url": "https://api.groq.com/openai/v1",
+        "help": "Free signup with no credit card, blazing fast, and reliable tool calling (~100k+ tokens/day).",
+        "models": [
+            {
+                "id": "llama-3.3-70b-versatile",
+                "label": "Llama 3.3 70B Versatile (Recommended — Free)",
+                "description": "Fast, dependable coaching and tool calling on Groq's free tier",
+            },
+            {
+                "id": "openai/gpt-oss-120b",
+                "label": "GPT-OSS 120B (Strongest Reasoning — Free)",
+                "description": "Deepest coaching and Playbook analysis on Groq",
+            },
+            {
+                "id": "openai/gpt-oss-20b",
+                "label": "GPT-OSS 20B (Ultra-Fast, Lightest Quota)",
+                "description": "Very fast responses with minimal daily token usage",
+            },
+        ],
     },
     {
-        "id": "gemini-4-hydrogen",
-        "label": "Gemini 4 Hydrogen (Fast & Balanced)",
-        "description": "Fast, cost-effective daily coaching and tool calling",
+        "id": "gemini",
+        "name": "Google Gemini (Free Tier or Pay-As-You-Go)",
+        "short_name": "Gemini",
+        "requires_key": True,
+        "key_field": "gemini_api_key",
+        "key_placeholder": "Paste your Gemini API key (starts with AIza...)",
+        "signup_url": "https://aistudio.google.com/apikey",
+        "signup_label": "Get Gemini Key ↗",
+        "base_url": "",
+        "help": "Free tier supports Gemini 4 Hydrogen & 3.5 Flash-Lite (1M context) with automatic retry/fallback. Pay-As-You-Go unlocks Neon/Carbon for pennies/month.",
+        "models": [
+            {
+                "id": "gemini-4-hydrogen",
+                "label": "Gemini 4 Hydrogen (Recommended — Works on Free Tier)",
+                "description": "1M context, strong tool calling, works on Free Tier & PAYG",
+            },
+            {
+                "id": "gemini-3.5-flash-lite",
+                "label": "Gemini 3.5 Flash-Lite (Free Tier — Highest Quota)",
+                "description": "Fastest, highest free-tier quota & automatic fallback model",
+            },
+            {
+                "id": "gemini-4-neon",
+                "label": "Gemini 4 Neon (Paid / Pay-As-You-Go)",
+                "description": "Frontier-level coaching intelligence with fast completion",
+            },
+            {
+                "id": "gemini-4-carbon",
+                "label": "Gemini 4 Carbon (Paid / Pay-As-You-Go)",
+                "description": "Strongest reasoning model for deep Playbook & plan analysis",
+            },
+        ],
     },
     {
-        "id": "gemini-4-carbon",
-        "label": "Gemini 4 Carbon (Deepest Reasoning)",
-        "description": "Maximum analytical depth for complex plans and playbook analysis",
+        "id": "openrouter",
+        "name": "OpenRouter (Free Models — 50 req/day)",
+        "short_name": "OpenRouter",
+        "requires_key": True,
+        "key_field": "openrouter_api_key",
+        "key_placeholder": "Paste your OpenRouter API key (starts with sk-or-...)",
+        "signup_url": "https://openrouter.ai/keys",
+        "signup_label": "Get OpenRouter Key ↗",
+        "base_url": "https://openrouter.ai/api/v1",
+        "help": "50 free requests/day with no card (1,000/day with a one-time $10 top-up). Use openrouter/free to auto-route around busy models.",
+        "models": [
+            {
+                "id": "openrouter/free",
+                "label": "OpenRouter Free Auto-Router (Recommended)",
+                "description": "Automatically selects an available free tool-capable model",
+            },
+            {
+                "id": "nvidia/nemotron-3.5-lightning:free",
+                "label": "NVIDIA Nemotron 3.5 Lightning (Free, 1M ctx)",
+                "description": "Large context window with fast tool calling",
+            },
+            {
+                "id": "google/gemma-4-31b-it:free",
+                "label": "Gemma 4 31B Instruct (Free)",
+                "description": "Strong open-weight reasoning and structured output",
+            },
+        ],
     },
     {
-        "id": "gemini-3.5-flash-lite",
-        "label": "Gemini 3.5 Flash-Lite (Lowest Cost)",
-        "description": "Ultra-fast, lowest-cost option for quick questions",
+        "id": "custom",
+        "name": "Custom OpenAI-Compatible (Ollama / LM Studio)",
+        "short_name": "Custom / Local",
+        "requires_key": False,
+        "key_field": "custom_api_key",
+        "key_placeholder": "Optional API key (leave blank for local Ollama)",
+        "signup_url": "",
+        "signup_label": "",
+        "base_url": "http://localhost:11434/v1",
+        "help": "Connect to a local Ollama or LM Studio server (100% free & offline) or any OpenAI-compatible API.",
+        "models": [
+            {
+                "id": "qwen3:14b",
+                "label": "Custom model (enter model name below)",
+                "description": "Any tool-capable model served by your local/custom endpoint",
+            }
+        ],
+    },
+    {
+        "id": "web_only",
+        "name": "Free Web Chat Mode (Zero API Keys — Copy & Paste)",
+        "short_name": "Web Chat",
+        "requires_key": False,
+        "key_field": "",
+        "key_placeholder": "",
+        "signup_url": "",
+        "signup_label": "",
+        "base_url": "",
+        "help": "Use the app's local database, Intervals.icu sync, Playbook prompt builder, and Zwift .zwo importer with free ChatGPT, Gemini, or Claude in your browser — $0 forever.",
+        "models": [],
     },
 ]
 
-DEFAULT_MODEL_ID = "gemini-4-neon"
+PROVIDER_MAP: dict[str, dict[str, Any]] = {p["id"]: p for p in AI_PROVIDERS}
+
+# Backwards-compatible list of Gemini models
+AVAILABLE_MODELS: list[dict[str, str]] = list(PROVIDER_MAP["gemini"]["models"])
+DEFAULT_PROVIDER_ID = "groq"
+DEFAULT_MODEL_ID = "llama-3.3-70b-versatile"
+DEFAULT_GEMINI_MODEL_ID = "gemini-4-hydrogen"
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "setup_complete": False,
@@ -48,9 +158,16 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "weight_kg": 75.0,
     "ftp": 200,
     "max_hr": 185,
+    "ai_provider": DEFAULT_PROVIDER_ID,
+    "ai_model": DEFAULT_MODEL_ID,
+    "groq_api_key": "",
     "gemini_api_key": "",
-    "gemini_model": DEFAULT_MODEL_ID,
-    "playbook_model": DEFAULT_MODEL_ID,
+    "gemini_model": DEFAULT_GEMINI_MODEL_ID,
+    "playbook_model": "",
+    "openrouter_api_key": "",
+    "custom_base_url": "http://localhost:11434/v1",
+    "custom_api_key": "",
+    "custom_model": "qwen3:14b",
     "intervals_api_key": "",
     "intervals_athlete_id": "0",
     "zwift_id": "",
@@ -81,7 +198,11 @@ def get_data_dir() -> Path:
         base = Path(override).expanduser()
     elif os.name == "nt":
         appdata = os.getenv("APPDATA", "").strip()
-        base = (Path(appdata) / "CyclingCoach") if appdata else (Path.home() / "AppData" / "Roaming" / "CyclingCoach")
+        base = (
+            (Path(appdata) / "CyclingCoach")
+            if appdata
+            else (Path.home() / "AppData" / "Roaming" / "CyclingCoach")
+        )
     else:
         base = Path.home() / ".cycling_coach"
     base.mkdir(parents=True, exist_ok=True)
@@ -98,19 +219,47 @@ def _slugify_rider(name: str) -> str:
     return cleaned or "athlete"
 
 
+def _default_model_for_provider(provider_id: str) -> str:
+    prov = PROVIDER_MAP.get(provider_id)
+    if prov and prov.get("models"):
+        return str(prov["models"][0]["id"])
+    return ""
+
+
+def _mask_key(raw: str) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return ""
+    if len(val) >= 12:
+        return f"{val[:6]}...{val[-4:]}"
+    return "••••"
+
+
 def load_settings() -> dict[str, Any]:
     """Load persisted settings merged with defaults."""
     cfg_path = get_config_path()
     settings = dict(DEFAULT_SETTINGS)
+    raw_loaded: dict[str, Any] = {}
     if cfg_path.is_file():
         try:
             loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
+                raw_loaded = loaded
                 settings.update(loaded)
         except Exception:
             pass
 
-    # Sanitize numeric and model fields
+    # Upgrade legacy config files that only had gemini_api_key without ai_provider
+    if "ai_provider" not in raw_loaded and raw_loaded.get("gemini_api_key"):
+        settings["ai_provider"] = "gemini"
+        settings["ai_model"] = raw_loaded.get("gemini_model") or DEFAULT_GEMINI_MODEL_ID
+
+    provider = str(settings.get("ai_provider") or DEFAULT_PROVIDER_ID).strip().lower()
+    if provider not in PROVIDER_MAP:
+        provider = DEFAULT_PROVIDER_ID
+    settings["ai_provider"] = provider
+
+    # Sanitize numeric fields
     try:
         settings["weight_kg"] = max(30.0, min(250.0, float(settings.get("weight_kg") or 75.0)))
     except (TypeError, ValueError):
@@ -124,12 +273,29 @@ def load_settings() -> dict[str, Any]:
     except (TypeError, ValueError):
         settings["max_hr"] = 185
 
-    valid_ids = {m["id"] for m in AVAILABLE_MODELS}
-    if settings.get("gemini_model") not in valid_ids:
-        settings["gemini_model"] = DEFAULT_MODEL_ID
-    if settings.get("playbook_model") not in valid_ids:
-        settings["playbook_model"] = DEFAULT_MODEL_ID
+    # Validate active provider model
+    gemini_valid = {m["id"] for m in PROVIDER_MAP["gemini"]["models"]}
+    if settings.get("gemini_model") not in gemini_valid:
+        settings["gemini_model"] = DEFAULT_GEMINI_MODEL_ID
 
+    active_model = str(settings.get("ai_model") or "").strip()
+    if provider == "gemini":
+        if active_model not in gemini_valid:
+            active_model = str(settings["gemini_model"])
+        settings["gemini_model"] = active_model
+    elif provider == "custom":
+        active_model = str(settings.get("custom_model") or active_model or "qwen3:14b").strip()
+        settings["custom_model"] = active_model
+    elif provider == "web_only":
+        active_model = ""
+    else:
+        if not active_model:
+            active_model = _default_model_for_provider(provider)
+    settings["ai_model"] = active_model
+
+    settings["custom_base_url"] = (
+        str(settings.get("custom_base_url") or "http://localhost:11434/v1").strip().rstrip("/")
+    )
     settings["intervals_athlete_id"] = str(settings.get("intervals_athlete_id") or "0").strip() or "0"
     settings["zwift_id"] = re.sub(r"\D+", "", str(settings.get("zwift_id") or "").strip())
     settings["auto_sync_on_startup"] = bool(settings.get("auto_sync_on_startup", True))
@@ -143,7 +309,13 @@ def save_settings(updates: dict[str, Any]) -> dict[str, Any]:
         if key in DEFAULT_SETTINGS:
             current[key] = val
 
-    # Re-run sanitization via round-trip
+    # Keep gemini_model and custom_model in sync with ai_model when provider matches
+    prov = str(current.get("ai_provider") or DEFAULT_PROVIDER_ID)
+    if prov == "gemini" and current.get("ai_model"):
+        current["gemini_model"] = current["ai_model"]
+    elif prov == "custom" and current.get("ai_model"):
+        current["custom_model"] = current["ai_model"]
+
     cfg_path = get_config_path()
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = cfg_path.with_suffix(".json.tmp")
@@ -181,7 +353,6 @@ def apply_settings_to_runtime(settings: dict[str, Any] | None = None) -> dict[st
     os.environ["GEMINI_API_KEY"] = str(cfg.get("gemini_api_key") or "")
     os.environ["SYNC_SOURCE"] = "intervals" if cfg.get("intervals_api_key") else "none"
 
-    # Update already-imported src.config attributes dynamically
     if "src.config" in sys.modules:
         src_config = sys.modules["src.config"]
         src_config.DATA_DIR = data_dir
@@ -201,7 +372,6 @@ def apply_settings_to_runtime(settings: dict[str, Any] | None = None) -> dict[st
         src_config.GEMINI_API_KEY = str(cfg.get("gemini_api_key") or "")
         src_config.SYNC_SOURCE = "intervals" if cfg.get("intervals_api_key") else "none"
 
-    # Update cached module globals in analyse-activities.py if loaded
     if _ANALYSE_MODULE is not None:
         _sync_analyse_module_globals(_ANALYSE_MODULE, cfg, data_dir)
 
@@ -246,15 +416,31 @@ def load_analyse_module() -> Any:
     return mod
 
 
+def has_active_ai_configured(cfg: dict[str, Any] | None = None) -> bool:
+    """Return True if the selected AI provider is ready to make live API calls."""
+    s = cfg if cfg is not None else load_settings()
+    prov = s.get("ai_provider")
+    if prov == "web_only":
+        return False
+    if prov == "custom":
+        return bool(str(s.get("custom_base_url") or "").strip())
+    info = PROVIDER_MAP.get(str(prov))
+    if not info:
+        return False
+    key_field = info.get("key_field") or ""
+    return bool(str(s.get(key_field) or "").strip())
+
+
 def public_settings(settings: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Return a frontend-safe view of settings (including masked API key hints)."""
+    """Return a frontend-safe view of settings (keys masked, never exposed raw)."""
     cfg = dict(settings if settings is not None else load_settings())
-    g_key = str(cfg.get("gemini_api_key") or "")
-    i_key = str(cfg.get("intervals_api_key") or "")
-    cfg["has_gemini_api_key"] = bool(g_key)
-    cfg["has_intervals_api_key"] = bool(i_key)
-    cfg["gemini_api_key_masked"] = f"{g_key[:6]}...{g_key[-4:]}" if len(g_key) >= 12 else ("••••" if g_key else "")
-    cfg["intervals_api_key_masked"] = f"{i_key[:4]}...{i_key[-4:]}" if len(i_key) >= 10 else ("••••" if i_key else "")
+    for key_field in ("groq_api_key", "gemini_api_key", "openrouter_api_key", "custom_api_key", "intervals_api_key"):
+        raw = str(cfg.pop(key_field, "") or "")
+        cfg[f"has_{key_field}"] = bool(raw)
+        cfg[f"{key_field}_masked"] = _mask_key(raw)
+
+    cfg["has_active_ai"] = has_active_ai_configured(settings if settings is not None else load_settings())
     cfg["data_dir"] = str(get_data_dir())
     cfg["available_models"] = AVAILABLE_MODELS
+    cfg["ai_providers"] = AI_PROVIDERS
     return cfg

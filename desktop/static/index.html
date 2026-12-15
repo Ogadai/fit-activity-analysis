@@ -85,30 +85,52 @@
         </div>
       </section>
 
-      <!-- Step 2: Gemini & Intervals.icu Keys -->
+      <!-- Step 2: AI Provider & Intervals.icu Keys -->
       <section class="wizard-pane hidden" id="wiz-step-2">
-        <h2>Connect Gemini AI &amp; Intervals.icu</h2>
-        <p class="muted">Your keys are stored locally on your PC only — nothing is shared with any third-party server.</p>
+        <h2>Connect your AI Coach &amp; Intervals.icu</h2>
+        <p class="muted">Your keys are stored locally on your PC only. Pick a free no-card API (like Groq or Gemini Free Tier), or choose Zero-Key Web Chat Mode.</p>
 
         <div class="card-panel">
           <div class="panel-head">
             <div>
-              <h3>1. Google Gemini API Key <span class="badge badge-req">Required</span></h3>
-              <p class="muted">Powers your personal coach and Playbook analysis.</p>
+              <h3>1. AI Coach Provider <span class="badge badge-req">Free Options Available</span></h3>
+              <p class="muted" id="wiz-provider-help">Pick how your coach connects to AI.</p>
             </div>
-            <button type="button" class="btn btn-sm btn-ghost" data-open-url="https://aistudio.google.com/apikey">Get a Gemini Key ↗</button>
+            <button type="button" class="btn btn-sm btn-ghost" id="btn-wiz-provider-signup">Get Free Key ↗</button>
           </div>
-          <div class="input-with-btn">
-            <input type="password" id="wiz-gemini-key" placeholder="Paste your Gemini API key (starts with AIza...)" autocomplete="off" />
-            <button type="button" class="btn btn-secondary" id="btn-wiz-test-gemini">Test Key</button>
-          </div>
-          <div class="form-row-inline">
-            <label class="field inline-field">
-              <span>Coach Model</span>
+
+          <div class="form-grid compact">
+            <label class="field">
+              <span>AI Provider</span>
+              <select id="wiz-provider"></select>
+            </label>
+            <label class="field" id="wiz-model-wrap">
+              <span>Model</span>
               <select id="wiz-model"></select>
             </label>
           </div>
-          <div class="status-msg" id="wiz-gemini-status"></div>
+
+          <div id="wiz-custom-fields" class="form-grid compact hidden">
+            <label class="field">
+              <span>OpenAI-Compatible Base URL</span>
+              <input type="text" id="wiz-custom-url" placeholder="http://localhost:11434/v1" />
+            </label>
+            <label class="field">
+              <span>Custom Model Name</span>
+              <input type="text" id="wiz-custom-model" placeholder="qwen3:14b" />
+            </label>
+          </div>
+
+          <div id="wiz-key-row" class="input-with-btn">
+            <input type="password" id="wiz-ai-key" placeholder="Paste your API key..." autocomplete="off" />
+            <button type="button" class="btn btn-secondary" id="btn-wiz-test-ai">Test Connection</button>
+          </div>
+          <div id="wiz-webonly-note" class="hidden info-banner">
+            <strong>Zero-Key Mode selected!</strong> You won't need any API key — the app will sync your rides,
+            analyse your archive, and give you one-click <strong>Copy Brief</strong> prompts to paste into free
+            ChatGPT, Gemini, or Claude in your browser (plus a <strong>Paste .zwo into Zwift</strong> importer).
+          </div>
+          <div class="status-msg" id="wiz-ai-status"></div>
         </div>
 
         <div class="card-panel">
@@ -187,6 +209,8 @@
         <div class="card-panel">
           <div class="action-row">
             <button type="button" class="btn btn-primary" id="btn-wiz-gen-playbook">✨ Analyse Archive &amp; Build Playbook</button>
+            <button type="button" class="btn btn-secondary" id="btn-wiz-copy-playbook-prompt">📋 Copy Prompt</button>
+            <a class="btn btn-secondary" href="/api/web-bridge/archive-csv" download="cycling_archive.csv" title="Download compact CSV to attach in ChatGPT / Gemini / Claude web for Python code execution">⬇ Export CSV</a>
             <span class="muted" id="wiz-playbook-rides-hint"></span>
           </div>
           <div id="wiz-playbook-spinner" class="spinner-row hidden">
@@ -291,6 +315,7 @@
           <span class="topbar-model-pill" id="topbar-model">Gemini 4 Neon</span>
         </div>
         <div class="topbar-right">
+          <button type="button" class="btn btn-sm btn-secondary" id="btn-copy-web-brief" title="Copy your live readiness, recent rides &amp; Playbook to paste into free ChatGPT, Gemini, or Claude">📋 Copy Web Brief</button>
           <button type="button" class="sync-pill" id="btn-sync-now" title="Click to sync latest rides from Intervals.icu">
             <span class="sync-dot" id="sync-dot"></span>
             <span id="sync-label">Intervals.icu ready</span>
@@ -324,7 +349,9 @@
               <p class="muted" id="playbook-meta">Empirical correlation analysis of what training actually makes you faster.</p>
             </div>
             <div class="btn-group">
-              <button type="button" class="btn btn-secondary" id="btn-playbook-edit">Edit</button>
+              <a class="btn btn-secondary" href="/api/web-bridge/archive-csv" download="cycling_archive.csv" title="Download your ride archive CSV to attach in ChatGPT, Gemini, or Claude web with Code Interpreter">⬇ Export CSV</a>
+              <button type="button" class="btn btn-secondary" id="btn-playbook-copy-prompt" title="Copy the correlation dossier &amp; prompt to paste into free ChatGPT/Gemini/Claude web">📋 Copy Prompt</button>
+              <button type="button" class="btn btn-secondary" id="btn-playbook-edit">Edit / Paste</button>
               <button type="button" class="btn btn-primary" id="btn-playbook-regen">✨ Regenerate From Archive</button>
             </div>
           </div>
@@ -388,9 +415,27 @@
               <p class="muted" id="workouts-dest-info">Workouts created by your coach appear here and sync automatically into Zwift.</p>
             </div>
             <div class="btn-group">
+              <button type="button" class="btn btn-secondary" id="btn-toggle-paste-zwo">📥 Paste .zwo XML</button>
               <button type="button" class="btn btn-secondary" id="btn-open-zwift-folder">Open Zwift Folder</button>
               <button type="button" class="btn btn-secondary" id="btn-sync-all-zwift">Sync All to Zwift</button>
               <button type="button" class="btn btn-primary" id="btn-ask-workout">⚡ Design New Workout</button>
+            </div>
+          </div>
+          <div id="paste-zwo-panel" class="card-panel hidden" style="margin-bottom: 14px;">
+            <h3 style="margin:0 0 6px;">Import a Zwift Workout (.zwo) from Free Web Chat</h3>
+            <p class="muted" style="margin:0 0 10px;">Paste the <code>&lt;workout_file&gt;...&lt;/workout_file&gt;</code> XML generated by ChatGPT, Gemini, or Claude — we'll validate it and drop it straight into your Zwift Custom Workouts folder.</p>
+            <label class="field">
+              <span>Filename (optional)</span>
+              <input type="text" id="paste-zwo-filename" placeholder="e.g. 2026-12-15_sweet_spot_spark.zwo" />
+            </label>
+            <label class="field" style="margin-top:8px;">
+              <span>Zwift .zwo XML</span>
+              <textarea id="paste-zwo-xml" class="code-editor" rows="8" style="min-height:140px;" placeholder="Paste <workout_file> XML here..."></textarea>
+            </label>
+            <div class="action-row">
+              <button type="button" class="btn btn-primary" id="btn-save-pasted-zwo">Validate &amp; Save to Zwift</button>
+              <button type="button" class="btn btn-ghost" id="btn-cancel-paste-zwo">Cancel</button>
+              <span class="status-msg" id="paste-zwo-status"></span>
             </div>
           </div>
           <div class="status-msg" id="workouts-status"></div>
@@ -468,17 +513,43 @@
               </label>
             </div>
 
-            <h3 class="section-top">AI &amp; Sync Connections</h3>
+            <h3 class="section-top">AI Coach Provider &amp; Automatic Failover</h3>
+            <p class="muted" style="margin:0 0 8px;">Tip: If you save <strong>both</strong> a free Groq key and a Gemini key, the app automatically fails over if one is ever busy.</p>
             <div class="form-grid">
               <label class="field">
-                <span>Gemini API Key</span>
+                <span>Active AI Provider</span>
+                <select id="set-provider"></select>
+              </label>
+              <label class="field" id="set-model-wrap">
+                <span>Active Model</span>
+                <select id="set-model"></select>
+              </label>
+              <label class="field">
+                <span>Groq API Key (Free, No Card)</span>
+                <input type="password" id="set-groq-key" placeholder="Leave blank to keep saved key" autocomplete="off" />
+                <small class="hint" id="set-groq-masked"></small>
+              </label>
+              <label class="field">
+                <span>Google Gemini API Key</span>
                 <input type="password" id="set-gemini-key" placeholder="Leave blank to keep saved key" autocomplete="off" />
                 <small class="hint" id="set-gemini-masked"></small>
               </label>
               <label class="field">
-                <span>Coach Gemini Model</span>
-                <select id="set-model"></select>
+                <span>OpenRouter API Key (Free Models)</span>
+                <input type="password" id="set-openrouter-key" placeholder="Leave blank to keep saved key" autocomplete="off" />
+                <small class="hint" id="set-openrouter-masked"></small>
               </label>
+              <label class="field">
+                <span>Custom / Ollama Base URL &amp; Model</span>
+                <div class="input-with-btn" style="margin-top:0">
+                  <input type="text" id="set-custom-url" placeholder="http://localhost:11434/v1" />
+                  <input type="text" id="set-custom-model" placeholder="qwen3:14b" />
+                </div>
+              </label>
+            </div>
+
+            <h3 class="section-top">Intervals.icu Auto-Sync</h3>
+            <div class="form-grid">
               <label class="field">
                 <span>Intervals.icu API Key</span>
                 <input type="password" id="set-intervals-key" placeholder="Leave blank to keep saved key" autocomplete="off" />

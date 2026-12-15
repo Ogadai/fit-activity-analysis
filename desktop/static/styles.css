@@ -243,6 +243,39 @@ input[type="text"], input[type="number"], input[type="password"], select, textar
   gap: 10px;
   font-size: 12.5px;
 }
+.info-banner {
+  margin-top: 10px;
+  padding: 10px 13px;
+  border-radius: var(--radius-sm);
+  background: rgba(56, 189, 248, 0.10);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.web-bridge-card {
+  margin: auto;
+  max-width: 720px;
+  width: 100%;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 22px 24px;
+}
+.web-bridge-card h2 { margin: 0 0 6px; font-size: 19px; }
+.toast-banner {
+  position: fixed;
+  bottom: 20px;
+  right: 22px;
+  background: var(--bg-card);
+  border: 1px solid var(--green);
+  color: var(--text);
+  padding: 10px 16px;
+  border-radius: 10px;
+  box-shadow: var(--shadow);
+  font-size: 13px;
+  font-weight: 600;
+  z-index: 9999;
+}
 .quick-pills { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
 .pill-btn {
   background: var(--bg-input);

@@ -212,15 +212,35 @@ async def _api_save_settings(request: Request) -> JSONResponse:
     if not isinstance(body, dict):
         return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
 
-    # Preserve existing keys if frontend sent empty masked placeholder
+    # Preserve existing secrets if frontend sent the __KEEP__ sentinel
     updates = dict(body)
-    if updates.get("gemini_api_key") == "__KEEP__":
-        updates.pop("gemini_api_key", None)
-    if updates.get("intervals_api_key") == "__KEEP__":
-        updates.pop("intervals_api_key", None)
+    for secret_key in ("groq_api_key", "gemini_api_key", "openrouter_api_key", "custom_api_key", "intervals_api_key"):
+        if updates.get(secret_key) == "__KEEP__":
+            updates.pop(secret_key, None)
 
     saved = desktop_settings.save_settings(updates)
     return JSONResponse({"saved": True, "settings": desktop_settings.public_settings(saved)})
+
+
+async def _api_test_provider(request: Request) -> JSONResponse:
+    body = await request.json()
+    cfg = desktop_settings.load_settings()
+    provider = str(body.get("provider") or cfg.get("ai_provider") or "groq").strip().lower()
+    info = desktop_settings.PROVIDER_MAP.get(provider) or {}
+    key_field = str(info.get("key_field") or "")
+    raw_key = str(body.get("api_key") or "").strip()
+    if (not raw_key or raw_key == "__KEEP__") and key_field:
+        raw_key = str(cfg.get(key_field) or "")
+    model = str(body.get("model") or "").strip()
+    base_url = str(body.get("base_url") or cfg.get("custom_base_url") or "").strip()
+    result = await asyncio.to_thread(
+        gemini_coach.test_provider_connection,
+        provider,
+        raw_key,
+        model,
+        base_url,
+    )
+    return JSONResponse(result)
 
 
 async def _api_test_gemini(request: Request) -> JSONResponse:
@@ -228,7 +248,7 @@ async def _api_test_gemini(request: Request) -> JSONResponse:
     key = str(body.get("api_key") or "").strip()
     if not key or key == "__KEEP__":
         key = str(desktop_settings.load_settings().get("gemini_api_key") or "")
-    model = str(body.get("model") or desktop_settings.DEFAULT_MODEL_ID).strip()
+    model = str(body.get("model") or desktop_settings.DEFAULT_GEMINI_MODEL_ID).strip()
     result = await asyncio.to_thread(gemini_coach.test_gemini_api_key, key, model)
     return JSONResponse(result)
 
@@ -316,10 +336,20 @@ async def _api_open_folder(request: Request) -> JSONResponse:
 
 
 async def _api_open_external_url(request: Request) -> JSONResponse:
-    """Open trusted documentation/API-key links in the user's default browser."""
+    """Open trusted documentation/API-key/web-chat links in the user's default browser."""
     body = await request.json()
     url = str(body.get("url") or "").strip()
-    if not url.startswith(("https://aistudio.google.com", "https://intervals.icu", "https://www.zwift.com")):
+    allowed_prefixes = (
+        "https://aistudio.google.com",
+        "https://console.groq.com",
+        "https://openrouter.ai",
+        "https://intervals.icu",
+        "https://www.zwift.com",
+        "https://chatgpt.com",
+        "https://gemini.google.com",
+        "https://claude.ai",
+    )
+    if not url.startswith(allowed_prefixes):
         return JSONResponse({"error": "Unsupported external URL"}, status_code=400)
     webbrowser.open(url)
     return JSONResponse({"opened": True})
@@ -576,6 +606,60 @@ async def _api_sync_workouts_zwift(_request: Request) -> JSONResponse:
     return JSONResponse(res)
 
 
+async def _api_paste_workout(request: Request) -> JSONResponse:
+    """Validate & save a pasted Zwift .zwo XML workout (great for Zero-Key Web Chat Mode!)."""
+    body = await request.json()
+    filename = str(body.get("filename") or "").strip()
+    zwo_xml = str(body.get("zwo_xml") or "").strip()
+    if not zwo_xml:
+        return JSONResponse({"saved": False, "errors": ["Please paste the Zwift .zwo XML content first."]}, status_code=400)
+    if not filename:
+        filename = f"{datetime.now().strftime('%Y-%m-%d')}_custom_workout.zwo"
+    res = await asyncio.to_thread(coach_tools.save_zwift_workout, filename, zwo_xml, True)
+    return JSONResponse(res)
+
+
+# --- Zero-Key Free Web Chat Bridge ---
+async def _api_web_bridge_coaching_brief(request: Request) -> JSONResponse:
+    question = ""
+    include_zwift_guide = False
+    try:
+        body = await request.json()
+        if isinstance(body, dict):
+            question = str(body.get("question") or "")
+            include_zwift_guide = bool(body.get("include_zwift_guide", False))
+    except Exception:
+        pass
+    prompt = await asyncio.to_thread(
+        coach_tools.build_web_chat_coaching_brief,
+        question,
+        include_zwift_guide,
+    )
+    return JSONResponse({"prompt": prompt})
+
+
+async def _api_web_bridge_playbook_prompt(_request: Request) -> JSONResponse:
+    try:
+        res = await asyncio.to_thread(playbook_generator.build_clipboard_playbook_prompt)
+        return JSONResponse(res)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+async def _api_web_bridge_archive_csv(_request: Request) -> Response:
+    csv_text = await asyncio.to_thread(playbook_generator.export_compact_rides_csv)
+    if not csv_text:
+        return JSONResponse(
+            {"error": "No rides in your local database yet. Import your Zwift archive or sync first."},
+            status_code=404,
+        )
+    return PlainTextResponse(
+        csv_text,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="cycling_archive.csv"'},
+    )
+
+
 # --- Coach Chat ---
 async def _api_list_chats(_request: Request) -> JSONResponse:
     return JSONResponse({"sessions": chat_db.list_sessions(limit=50)})
@@ -660,8 +744,12 @@ def create_desktop_app() -> Starlette:
         Route("/api/bootstrap", _api_bootstrap, methods=["GET"]),
         Route("/api/settings", _api_get_settings, methods=["GET"]),
         Route("/api/settings", _api_save_settings, methods=["POST"]),
+        Route("/api/test/provider", _api_test_provider, methods=["POST"]),
         Route("/api/test/gemini", _api_test_gemini, methods=["POST"]),
         Route("/api/test/intervals", _api_test_intervals, methods=["POST"]),
+        Route("/api/web-bridge/coaching-brief", _api_web_bridge_coaching_brief, methods=["POST"]),
+        Route("/api/web-bridge/playbook-prompt", _api_web_bridge_playbook_prompt, methods=["GET"]),
+        Route("/api/web-bridge/archive-csv", _api_web_bridge_archive_csv, methods=["GET"]),
         Route("/api/zwift/detect", _api_zwift_detect, methods=["GET"]),
         Route("/api/system/pick-folder", _api_pick_folder, methods=["POST"]),
         Route("/api/system/open-folder", _api_open_folder, methods=["POST"]),
@@ -679,6 +767,7 @@ def create_desktop_app() -> Starlette:
         Route("/api/notes/{note_id:int}", _api_delete_note, methods=["DELETE"]),
         Route("/api/workouts", _api_list_workouts, methods=["GET"]),
         Route("/api/workouts/sync-zwift", _api_sync_workouts_zwift, methods=["POST"]),
+        Route("/api/workouts/paste", _api_paste_workout, methods=["POST"]),
         Route("/api/workouts/{filename}", _api_download_workout, methods=["GET"]),
         Route("/api/chats", _api_list_chats, methods=["GET"]),
         Route("/api/chats", _api_create_chat, methods=["POST"]),

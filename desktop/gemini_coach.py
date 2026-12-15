@@ -1,17 +1,23 @@
-"""Gemini Interactions API coaching client with streaming & multi-step tool calling.
+"""Multi-provider AI coaching client with streaming, tool calling, retry & fallback.
 
-Uses the current ``google-genai`` SDK (Interactions API, ``client.interactions.create``)
-with current Gemini 4 models (``gemini-4-neon``, ``gemini-4-hydrogen``, ``gemini-4-carbon``,
-``gemini-3.5-flash-lite``).
+Supports:
+- **Groq** (free, no credit card, OpenAI-compatible Chat Completions + tool calling)
+- **Google Gemini** (`google-genai` Interactions API, free tier + PAYG, with automatic
+  backoff retry and fallback to `gemini-3.5-flash-lite`)
+- **OpenRouter** (`:free` models with automatic fallback to `openrouter/free`)
+- **Custom OpenAI-Compatible** (Ollama, LM Studio, or any local/remote OpenAI API)
+- Automatic cross-provider failover when a backup provider key (e.g. Groq + Gemini) is saved.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import time
 from collections.abc import Iterator
 from typing import Any
 
+import httpx
 import requests
 
 from desktop import chat_db, coach_tools
@@ -20,6 +26,172 @@ from desktop import settings as desktop_settings
 logger = logging.getLogger(__name__)
 
 _MAX_TOOL_ROUNDS = 10
+_RETRY_BACKOFFS_SEC = (1.5, 3.5)
+
+
+def _is_transient_rate_error(exc_or_msg: Any, status_code: int | None = None) -> bool:
+    if status_code in (429, 502, 503, 504, 529):
+        return True
+    msg = str(exc_or_msg).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "429",
+            "503",
+            "502",
+            "529",
+            "resource_exhausted",
+            "rate limit",
+            "rate_limit",
+            "too many requests",
+            "too busy",
+            "overloaded",
+            "unavailable",
+            "try again",
+            "quota",
+        )
+    )
+
+
+def _resolve_provider_runtime(
+    cfg: dict[str, Any],
+    provider_override: str | None = None,
+    model_override: str | None = None,
+) -> dict[str, str]:
+    """Return resolved ``{provider, model, api_key, base_url}`` for an AI call."""
+    prov = (provider_override or cfg.get("ai_provider") or desktop_settings.DEFAULT_PROVIDER_ID).strip().lower()
+    info = desktop_settings.PROVIDER_MAP.get(prov)
+    if info is None:
+        raise ValueError(f"Unsupported AI provider: {prov}")
+    if prov == "web_only":
+        raise ValueError(
+            "You are in Free Web Chat Mode (zero API keys). Use the 'Copy Coaching Brief' button "
+            "to paste into free ChatGPT/Gemini/Claude, or add a free Groq/Gemini key in Settings."
+        )
+
+    if prov == "custom":
+        base_url = str(cfg.get("custom_base_url") or "http://localhost:11434/v1").strip().rstrip("/")
+        api_key = str(cfg.get("custom_api_key") or "").strip()
+        model = (model_override or cfg.get("custom_model") or cfg.get("ai_model") or "qwen3:14b").strip()
+        return {"provider": prov, "model": model, "api_key": api_key, "base_url": base_url}
+
+    key_field = str(info.get("key_field") or "")
+    api_key = str(cfg.get(key_field) or "").strip()
+    if not api_key:
+        raise ValueError(f"Missing API key for {info['short_name']}. Add it in Settings or switch provider.")
+
+    default_model = str((info.get("models") or [{}])[0].get("id") or "")
+    if provider_override and provider_override != cfg.get("ai_provider"):
+        model = (model_override or default_model).strip()
+    else:
+        model = (model_override or cfg.get("ai_model") or default_model).strip()
+    return {
+        "provider": prov,
+        "model": model,
+        "api_key": api_key,
+        "base_url": str(info.get("base_url") or "").rstrip("/"),
+    }
+
+
+def _build_fallback_targets(primary: dict[str, str], cfg: dict[str, Any]) -> list[dict[str, str]]:
+    """Build ordered list of fallback ``(provider, model)`` targets when primary is throttled/busy."""
+    targets: list[dict[str, str]] = []
+    p = primary["provider"]
+    m = primary["model"]
+
+    # Within-provider fallbacks
+    if p == "gemini" and m != "gemini-3.5-flash-lite":
+        targets.append({**primary, "model": "gemini-3.5-flash-lite"})
+    elif p == "groq" and m != "openai/gpt-oss-20b":
+        targets.append({**primary, "model": "openai/gpt-oss-20b"})
+    elif p == "openrouter" and m != "openrouter/free":
+        targets.append({**primary, "model": "openrouter/free"})
+
+    # Cross-provider fallbacks if the user saved another provider's key
+    for backup_prov, backup_model in (
+        ("groq", "llama-3.3-70b-versatile"),
+        ("gemini", "gemini-3.5-flash-lite"),
+        ("openrouter", "openrouter/free"),
+    ):
+        if backup_prov == p:
+            continue
+        info = desktop_settings.PROVIDER_MAP[backup_prov]
+        bkey = str(cfg.get(info["key_field"]) or "").strip()
+        if bkey:
+            targets.append(
+                {
+                    "provider": backup_prov,
+                    "model": backup_model,
+                    "api_key": bkey,
+                    "base_url": str(info.get("base_url") or "").rstrip("/"),
+                }
+            )
+    return targets
+
+
+# ---------------------------------------------------------------------------
+# Provider Connection Testers (Wizard & Settings)
+# ---------------------------------------------------------------------------
+def test_provider_connection(
+    provider: str,
+    api_key: str = "",
+    model: str = "",
+    base_url: str = "",
+) -> dict[str, Any]:
+    """Verify an API key / endpoint for Gemini, Groq, OpenRouter, or Custom OpenAI-compatible."""
+    prov = (provider or "groq").strip().lower()
+    if prov == "web_only":
+        return {"ok": True, "message": "Free Web Chat Mode requires no API key!"}
+
+    if prov == "gemini":
+        return test_gemini_api_key(api_key, model or desktop_settings.DEFAULT_GEMINI_MODEL_ID)
+
+    info = desktop_settings.PROVIDER_MAP.get(prov)
+    if info is None:
+        return {"ok": False, "error": f"Unknown provider: {prov}"}
+
+    key = (api_key or "").strip()
+    if info.get("requires_key") and not key:
+        return {"ok": False, "error": f"Please paste your {info['short_name']} API key first."}
+
+    resolved_url = (base_url or info.get("base_url") or "").strip().rstrip("/")
+    if not resolved_url:
+        return {"ok": False, "error": "Please enter a valid Base URL (e.g. http://localhost:11434/v1)."}
+
+    chosen_model = (model or (info.get("models") or [{}])[0].get("id") or "llama-3.3-70b-versatile").strip()
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    if prov == "openrouter":
+        headers["HTTP-Referer"] = "https://localhost/ai-cycling-coach"
+        headers["X-Title"] = "AI Cycling Coach"
+
+    try:
+        resp = httpx.post(
+            f"{resolved_url}/chat/completions",
+            headers=headers,
+            json={
+                "model": chosen_model,
+                "messages": [{"role": "user", "content": "Reply with OK."}],
+                "max_tokens": 16,
+            },
+            timeout=25.0,
+        )
+        if resp.status_code == 401:
+            return {"ok": False, "error": f"Invalid {info['short_name']} API key (401 Unauthorized)."}
+        if not resp.is_success:
+            return {"ok": False, "error": f"{info['short_name']} HTTP {resp.status_code}: {resp.text[:240]}"}
+        data = resp.json()
+        text = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "OK").strip()
+        return {
+            "ok": True,
+            "provider": prov,
+            "model": chosen_model,
+            "reply": text[:40],
+            "message": f"Connected to {info['short_name']} ({chosen_model})!",
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 def test_gemini_api_key(api_key: str, model: str | None = None) -> dict[str, Any]:
@@ -27,7 +199,7 @@ def test_gemini_api_key(api_key: str, model: str | None = None) -> dict[str, Any
     key = (api_key or "").strip()
     if not key:
         return {"ok": False, "error": "Please paste your Gemini API key first."}
-    chosen_model = (model or desktop_settings.DEFAULT_MODEL_ID).strip()
+    chosen_model = (model or desktop_settings.DEFAULT_GEMINI_MODEL_ID).strip()
     try:
         from google import genai
 
@@ -40,6 +212,7 @@ def test_gemini_api_key(api_key: str, model: str | None = None) -> dict[str, Any
         text = (resp.output_text or "").strip()
         return {
             "ok": True,
+            "provider": "gemini",
             "model": chosen_model,
             "reply": text[:40] or "OK",
             "message": f"Connected to Google Gemini ({chosen_model})!",
@@ -65,7 +238,6 @@ def test_intervals_api_key(api_key: str, athlete_id: str = "0") -> dict[str, Any
         if not resp.ok:
             return {"ok": False, "error": f"Intervals.icu returned HTTP {resp.status_code}: {resp.text[:200]}"}
         data = resp.json() if resp.content else {}
-        # Extract cycling sport settings if present
         ftp = None
         max_hr = None
         for sp in data.get("sportSettings") or []:
@@ -87,10 +259,145 @@ def test_intervals_api_key(api_key: str, athlete_id: str = "0") -> dict[str, Any
         return {"ok": False, "error": str(exc)}
 
 
-def _build_replay_history_steps(messages: list[dict[str, Any]], new_user_text: str) -> list[dict[str, Any]]:
-    """Convert stored SQLite chat messages into Interactions API step history for stateless fallback."""
+# ---------------------------------------------------------------------------
+# One-Shot Text Generation (Used by Playbook Generator Across All Providers)
+# ---------------------------------------------------------------------------
+def generate_text_once(
+    system_instruction: str,
+    prompt: str,
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+    api_key: str | None = None,
+    enable_code_execution: bool = False,
+) -> tuple[str, str, str]:
+    """
+    Generate a single non-streaming text completion using the active provider with
+    automatic retry on transient rate-limit errors and model/provider fallback.
+
+    When ``enable_code_execution=True``, enables server-side Python code execution on
+    supported providers (Gemini ``code_execution`` tool; Groq ``gpt-oss`` ``code_interpreter``),
+    gracefully retrying without it if a specific endpoint rejects the tool.
+
+    Returns ``(text, used_provider, used_model)``.
+    """
+    cfg = desktop_settings.apply_settings_to_runtime()
+    primary = _resolve_provider_runtime(cfg, provider_override=provider, model_override=model)
+    if api_key:
+        primary["api_key"] = api_key.strip()
+
+    candidates = [primary, *_build_fallback_targets(primary, cfg)]
+    last_exc: Exception | None = None
+
+    for target in candidates:
+        for attempt in range(len(_RETRY_BACKOFFS_SEC) + 1):
+            try:
+                text = _call_single_text(
+                    target,
+                    system_instruction,
+                    prompt,
+                    enable_code_execution=enable_code_execution,
+                )
+                if text.strip():
+                    return text.strip(), target["provider"], target["model"]
+                raise RuntimeError(f"{target['provider']} returned an empty response.")
+            except Exception as exc:
+                last_exc = exc
+                if _is_transient_rate_error(exc) and attempt < len(_RETRY_BACKOFFS_SEC):
+                    time.sleep(_RETRY_BACKOFFS_SEC[attempt])
+                    continue
+                if _is_transient_rate_error(exc) or "404" in str(exc):
+                    logger.warning(
+                        "Provider %s (%s) unavailable (%s); trying fallback...",
+                        target["provider"],
+                        target["model"],
+                        exc,
+                    )
+                    break
+                raise
+
+    raise RuntimeError(f"All AI providers failed: {last_exc}")
+
+
+def _call_single_text(
+    target: dict[str, str],
+    system_instruction: str,
+    prompt: str,
+    *,
+    enable_code_execution: bool = False,
+) -> str:
+    if target["provider"] == "gemini":
+        from google import genai
+
+        client = genai.Client(api_key=target["api_key"])
+        kwargs: dict[str, Any] = {
+            "model": target["model"],
+            "system_instruction": system_instruction,
+            "input": prompt,
+            "store": False,
+        }
+        if enable_code_execution:
+            kwargs["tools"] = [{"type": "code_execution"}]
+        try:
+            interaction = client.interactions.create(**kwargs)
+        except Exception as exc:
+            if enable_code_execution and not _is_transient_rate_error(exc):
+                logger.warning("Gemini code_execution failed (%s); retrying without code_execution.", exc)
+                kwargs.pop("tools", None)
+                interaction = client.interactions.create(**kwargs)
+            else:
+                raise
+        return (interaction.output_text or "").strip()
+
+    headers = {"Content-Type": "application/json"}
+    if target["api_key"]:
+        headers["Authorization"] = f"Bearer {target['api_key']}"
+    if target["provider"] == "openrouter":
+        headers["HTTP-Referer"] = "https://localhost/ai-cycling-coach"
+        headers["X-Title"] = "AI Cycling Coach"
+
+    use_groq_ci = (
+        enable_code_execution
+        and target["provider"] == "groq"
+        and "gpt-oss" in target["model"].lower()
+    )
+    payload: dict[str, Any] = {
+        "model": target["model"],
+        "messages": [
+            {"role": "system", "content": system_instruction},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.4,
+    }
+    if use_groq_ci:
+        payload["tools"] = [{"type": "code_interpreter"}]
+
+    resp = httpx.post(
+        f"{target['base_url']}/chat/completions",
+        headers=headers,
+        json=payload,
+        timeout=httpx.Timeout(connect=25.0, read=180.0, write=60.0, pool=25.0),
+    )
+    if not resp.is_success and use_groq_ci and resp.status_code == 400:
+        logger.warning("Groq code_interpreter rejected (%s); retrying without tool.", resp.text[:200])
+        payload.pop("tools", None)
+        resp = httpx.post(
+            f"{target['base_url']}/chat/completions",
+            headers=headers,
+            json=payload,
+            timeout=httpx.Timeout(connect=25.0, read=180.0, write=60.0, pool=25.0),
+        )
+    if not resp.is_success:
+        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+    data = resp.json()
+    return str(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+
+
+# ---------------------------------------------------------------------------
+# Streaming Multi-Turn Tool Calling: Gemini Interactions API
+# ---------------------------------------------------------------------------
+def _build_gemini_replay_history(messages: list[dict[str, Any]], new_user_text: str) -> list[dict[str, Any]]:
     steps: list[dict[str, Any]] = []
-    # Keep the most recent 24 messages to avoid unnecessary token bloat
     for msg in messages[-24:]:
         role = msg.get("role")
         text = str(msg.get("content") or "").strip()
@@ -104,7 +411,7 @@ def _build_replay_history_steps(messages: list[dict[str, Any]], new_user_text: s
     return steps
 
 
-def _run_one_streaming_round(
+def _run_gemini_streaming_round(
     client: Any,
     *,
     model: str,
@@ -112,14 +419,6 @@ def _run_one_streaming_round(
     payload_input: Any,
     previous_interaction_id: str | None,
 ) -> Iterator[tuple[str, Any]]:
-    """
-    Execute one streaming ``client.interactions.create`` turn.
-
-    Yields:
-      - ``("text", str)`` for incremental text deltas
-      - ``("thought", str)`` for incremental thought summaries (if any)
-      - ``("round_done", {"interaction_id": ..., "function_calls": [...], "text": ...})``
-    """
     kwargs: dict[str, Any] = {
         "model": model,
         "system_instruction": system_instruction,
@@ -166,11 +465,6 @@ def _run_one_streaming_round(
                 if chunk:
                     text_parts.append(chunk)
                     yield ("text", chunk)
-            elif d_type == "thought_summary":
-                content = getattr(delta, "content", None)
-                t_chunk = getattr(content, "text", None) if content is not None else getattr(delta, "text", None)
-                if t_chunk:
-                    yield ("thought", str(t_chunk))
             elif d_type == "arguments_delta":
                 idx = getattr(event, "index", ordered_indices[-1] if ordered_indices else 0)
                 if idx in calls_by_index:
@@ -181,7 +475,6 @@ def _run_one_streaming_round(
                 interaction_id = getattr(inter, "id", None) or interaction_id
                 completed_steps = list(getattr(inter, "steps", None) or [])
 
-    # Assemble parsed function calls cleanly
     function_calls: list[dict[str, Any]] = []
     if completed_steps:
         for step in completed_steps:
@@ -214,41 +507,304 @@ def _run_one_streaming_round(
                     parsed_args = {}
             if raw.get("id") and raw.get("name"):
                 function_calls.append(
-                    {
-                        "id": raw["id"],
-                        "name": raw["name"],
-                        "arguments": parsed_args,
-                    }
+                    {"id": raw["id"], "name": raw["name"], "arguments": parsed_args}
                 )
 
     yield (
         "round_done",
-        {
-            "interaction_id": interaction_id,
-            "function_calls": function_calls,
-            "text": "".join(text_parts),
-        },
+        {"interaction_id": interaction_id, "function_calls": function_calls, "text": "".join(text_parts)},
     )
 
 
+def _stream_gemini_session(
+    target: dict[str, str],
+    *,
+    system_instruction: str,
+    prior_messages: list[dict[str, Any]],
+    user_message: str,
+    previous_interaction_id: str | None,
+) -> Iterator[dict[str, Any]]:
+    """Run multi-round tool-calling chat turn on Gemini Interactions API with retries."""
+    from google import genai
+
+    client = genai.Client(api_key=target["api_key"])
+    prev_id = previous_interaction_id
+    next_input: Any = user_message
+    all_text_parts: list[str] = []
+    tool_call_log: list[dict[str, Any]] = []
+    did_replay = False
+
+    for rnd in range(_MAX_TOOL_ROUNDS):
+        round_result: dict[str, Any] | None = None
+        for attempt in range(len(_RETRY_BACKOFFS_SEC) + 1):
+            emitted_any_text = False
+            try:
+                for ev_kind, payload in _run_gemini_streaming_round(
+                    client,
+                    model=target["model"],
+                    system_instruction=system_instruction,
+                    payload_input=next_input,
+                    previous_interaction_id=prev_id,
+                ):
+                    if ev_kind == "text":
+                        emitted_any_text = True
+                        all_text_parts.append(payload)
+                        yield {"type": "text_delta", "text": payload}
+                    elif ev_kind == "round_done":
+                        round_result = payload
+                break
+            except Exception as exc:
+                if prev_id and not did_replay and rnd == 0 and not emitted_any_text and not _is_transient_rate_error(exc):
+                    did_replay = True
+                    prev_id = None
+                    next_input = _build_gemini_replay_history(prior_messages, user_message)
+                    continue
+                if _is_transient_rate_error(exc) and not emitted_any_text and attempt < len(_RETRY_BACKOFFS_SEC):
+                    wait_s = _RETRY_BACKOFFS_SEC[attempt]
+                    yield {"type": "status", "message": f"Gemini busy — retrying in {wait_s:.1f}s..."}
+                    time.sleep(wait_s)
+                    continue
+                raise
+
+        if round_result is None:
+            break
+        if round_result.get("interaction_id"):
+            prev_id = round_result["interaction_id"]
+
+        fcalls = round_result.get("function_calls") or []
+        if not fcalls:
+            break
+
+        result_blocks: list[dict[str, Any]] = []
+        for fc in fcalls:
+            fname = str(fc.get("name") or "")
+            fcall_id = str(fc.get("id") or "")
+            fargs = fc.get("arguments") or {}
+            label = coach_tools.TOOL_FRIENDLY_LABELS.get(fname, f"Running {fname}")
+            yield {"type": "tool_start", "name": fname, "label": label}
+            raw_res, res_text = coach_tools.execute_tool(fname, fargs)
+            ok = not (isinstance(raw_res, dict) and raw_res.get("error"))
+            summary = _summarize_tool_result(fname, raw_res)
+            entry = {"name": fname, "label": label, "ok": ok, "summary": summary}
+            tool_call_log.append(entry)
+            yield {"type": "tool_end", **entry}
+            result_blocks.append(
+                {
+                    "type": "function_result",
+                    "name": fname,
+                    "call_id": fcall_id,
+                    "result": [{"type": "text", "text": res_text}],
+                }
+            )
+        next_input = result_blocks
+
+    yield {
+        "type": "_turn_complete",
+        "text": "".join(all_text_parts).strip(),
+        "tool_calls": tool_call_log,
+        "last_interaction_id": prev_id,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Streaming Multi-Turn Tool Calling: OpenAI-Compatible (Groq / OpenRouter / Custom)
+# ---------------------------------------------------------------------------
+def _run_openai_streaming_round(
+    target: dict[str, str],
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+) -> Iterator[tuple[str, Any]]:
+    headers = {"Content-Type": "application/json"}
+    if target["api_key"]:
+        headers["Authorization"] = f"Bearer {target['api_key']}"
+    if target["provider"] == "openrouter":
+        headers["HTTP-Referer"] = "https://localhost/ai-cycling-coach"
+        headers["X-Title"] = "AI Cycling Coach"
+
+    payload: dict[str, Any] = {
+        "model": target["model"],
+        "messages": messages,
+        "tools": tools,
+        "tool_choice": "auto",
+        "stream": True,
+    }
+
+    text_parts: list[str] = []
+    calls_by_idx: dict[int, dict[str, Any]] = {}
+
+    with httpx.Client(timeout=httpx.Timeout(connect=25.0, read=180.0, write=60.0, pool=25.0)) as client:
+        with client.stream("POST", f"{target['base_url']}/chat/completions", headers=headers, json=payload) as resp:
+            if not resp.is_success:
+                err_body = resp.read().decode("utf-8", errors="ignore")[:300]
+                raise RuntimeError(f"HTTP {resp.status_code}: {err_body}")
+
+            for raw_line in resp.iter_lines():
+                if not raw_line:
+                    continue
+                line = raw_line.strip()
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                content = delta.get("content")
+                if content:
+                    text_parts.append(content)
+                    yield ("text", content)
+                for tc in delta.get("tool_calls") or []:
+                    idx = int(tc.get("index", 0))
+                    slot = calls_by_idx.setdefault(
+                        idx, {"id": "", "name": "", "arguments": ""}
+                    )
+                    if tc.get("id"):
+                        slot["id"] = str(tc["id"])
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        slot["name"] += str(fn["name"])
+                    if fn.get("arguments"):
+                        slot["arguments"] += str(fn["arguments"])
+
+    function_calls: list[dict[str, Any]] = []
+    for idx in sorted(calls_by_idx.keys()):
+        raw = calls_by_idx[idx]
+        if not raw["name"]:
+            continue
+        parsed_args: dict[str, Any] = {}
+        if raw["arguments"].strip():
+            try:
+                loaded = json.loads(raw["arguments"])
+                if isinstance(loaded, dict):
+                    parsed_args = loaded
+            except json.JSONDecodeError:
+                parsed_args = {}
+        function_calls.append(
+            {
+                "id": raw["id"] or f"call_{idx}",
+                "name": raw["name"],
+                "arguments": parsed_args,
+                "raw_arguments": raw["arguments"] or "{}",
+            }
+        )
+
+    yield ("round_done", {"function_calls": function_calls, "text": "".join(text_parts)})
+
+
+def _stream_openai_session(
+    target: dict[str, str],
+    *,
+    system_instruction: str,
+    prior_messages: list[dict[str, Any]],
+    user_message: str,
+) -> Iterator[dict[str, Any]]:
+    """Run multi-round tool-calling chat turn on Groq / OpenRouter / Custom OpenAI API."""
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system_instruction}]
+    for msg in prior_messages[-20:]:
+        role = msg.get("role")
+        content = str(msg.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            messages.append({"role": role, "content": content})
+    messages.append({"role": "user", "content": user_message})
+
+    tools = coach_tools.openai_tool_declarations()
+    all_text_parts: list[str] = []
+    tool_call_log: list[dict[str, Any]] = []
+    prov_label = desktop_settings.PROVIDER_MAP.get(target["provider"], {}).get("short_name", target["provider"])
+
+    for _rnd in range(_MAX_TOOL_ROUNDS):
+        round_result: dict[str, Any] | None = None
+        for attempt in range(len(_RETRY_BACKOFFS_SEC) + 1):
+            emitted_any_text = False
+            try:
+                for ev_kind, payload in _run_openai_streaming_round(target, messages, tools):
+                    if ev_kind == "text":
+                        emitted_any_text = True
+                        all_text_parts.append(payload)
+                        yield {"type": "text_delta", "text": payload}
+                    elif ev_kind == "round_done":
+                        round_result = payload
+                break
+            except Exception as exc:
+                if _is_transient_rate_error(exc) and not emitted_any_text and attempt < len(_RETRY_BACKOFFS_SEC):
+                    wait_s = _RETRY_BACKOFFS_SEC[attempt]
+                    yield {"type": "status", "message": f"{prov_label} rate-limited — retrying in {wait_s:.1f}s..."}
+                    time.sleep(wait_s)
+                    continue
+                raise
+
+        if round_result is None:
+            break
+        fcalls = round_result.get("function_calls") or []
+        if not fcalls:
+            break
+
+        # Append assistant tool_calls message
+        messages.append(
+            {
+                "role": "assistant",
+                "content": round_result.get("text") or None,
+                "tool_calls": [
+                    {
+                        "id": fc["id"],
+                        "type": "function",
+                        "function": {"name": fc["name"], "arguments": fc["raw_arguments"]},
+                    }
+                    for fc in fcalls
+                ],
+            }
+        )
+
+        # Execute each tool locally and append tool result messages
+        for fc in fcalls:
+            fname = str(fc["name"])
+            label = coach_tools.TOOL_FRIENDLY_LABELS.get(fname, f"Running {fname}")
+            yield {"type": "tool_start", "name": fname, "label": label}
+            raw_res, res_text = coach_tools.execute_tool(fname, fc.get("arguments") or {})
+            ok = not (isinstance(raw_res, dict) and raw_res.get("error"))
+            summary = _summarize_tool_result(fname, raw_res)
+            entry = {"name": fname, "label": label, "ok": ok, "summary": summary}
+            tool_call_log.append(entry)
+            yield {"type": "tool_end", **entry}
+
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": fc["id"],
+                    "name": fname,
+                    "content": res_text,
+                }
+            )
+
+    yield {
+        "type": "_turn_complete",
+        "text": "".join(all_text_parts).strip(),
+        "tool_calls": tool_call_log,
+        "last_interaction_id": None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Public Chat Turn Orchestrator (with Provider/Model Automatic Failover)
+# ---------------------------------------------------------------------------
 def stream_coach_turn(session_id: str, user_message: str) -> Iterator[dict[str, Any]]:
     """
-    Run a complete multi-step coaching chat turn with streaming SSE events.
-
-    Yields dictionaries suitable for JSON SSE serialization:
-      - ``{"type": "tool_start", "name": ..., "label": ...}``
-      - ``{"type": "tool_end", "name": ..., "label": ..., "ok": bool, "summary": ...}``
-      - ``{"type": "text_delta", "text": ...}``
-      - ``{"type": "done", "session_id": ..., "title": ..., "message": ..., "tool_calls": [...]}``
-      - ``{"type": "error", "error": ...}``
+    Run a complete multi-step coaching chat turn with streaming SSE events,
+    automatic retry on transient rate limits, and automatic model/provider fallback.
     """
     cfg = desktop_settings.apply_settings_to_runtime()
-    api_key = str(cfg.get("gemini_api_key") or "").strip()
-    if not api_key:
-        yield {"type": "error", "error": "Gemini API key is missing. Add your key in Settings first."}
+    try:
+        primary = _resolve_provider_runtime(cfg)
+    except ValueError as exc:
+        yield {"type": "error", "error": str(exc)}
         return
 
-    model = str(cfg.get("gemini_model") or desktop_settings.DEFAULT_MODEL_ID).strip()
     session = chat_db.get_session(session_id)
     if session is None:
         session = chat_db.create_session(title=user_message[:60] or "Coaching Chat")
@@ -257,7 +813,6 @@ def stream_coach_turn(session_id: str, user_message: str) -> Iterator[dict[str, 
     prior_messages = chat_db.get_messages(session_id)
     chat_db.add_message(session_id, "user", user_message)
 
-    # Auto-title new conversations from the first user prompt
     new_title = session["title"]
     if len(prior_messages) == 0:
         clean_title = " ".join(user_message.strip().split())
@@ -266,121 +821,95 @@ def stream_coach_turn(session_id: str, user_message: str) -> Iterator[dict[str, 
         new_title = clean_title or "Coaching Chat"
         chat_db.update_session(session_id, title=new_title)
 
-    from google import genai
-
-    client = genai.Client(api_key=api_key)
     system_instruction = coach_tools.build_coach_system_instruction(cfg)
+    candidates = [primary, *_build_fallback_targets(primary, cfg)]
+    last_error: str = ""
 
-    prev_id: str | None = session.get("last_interaction_id")
-    next_input: Any = user_message
-    all_text_parts: list[str] = []
-    tool_call_log: list[dict[str, Any]] = []
-    did_fallback_replay = False
+    for idx, target in enumerate(candidates):
+        if idx > 0:
+            prov_name = desktop_settings.PROVIDER_MAP.get(target["provider"], {}).get("short_name", target["provider"])
+            yield {
+                "type": "status",
+                "message": f"Primary model busy — falling back to {prov_name} ({target['model']})...",
+            }
 
-    try:
-        for _round in range(_MAX_TOOL_ROUNDS):
-            round_result: dict[str, Any] | None = None
-            try:
-                for ev_kind, payload in _run_one_streaming_round(
-                    client,
-                    model=model,
+        streamed_any_text = False
+        try:
+            gen = (
+                _stream_gemini_session(
+                    target,
                     system_instruction=system_instruction,
-                    payload_input=next_input,
-                    previous_interaction_id=prev_id,
-                ):
-                    if ev_kind == "text":
-                        all_text_parts.append(payload)
-                        yield {"type": "text_delta", "text": payload}
-                    elif ev_kind == "round_done":
-                        round_result = payload
-            except Exception as exc:
-                # If a stored previous_interaction_id expired (>1 day on free tier),
-                # transparently replay local SQLite chat history in a fresh chain!
-                if prev_id and not did_fallback_replay and _round == 0:
-                    logger.info("Previous interaction ID expired (%s); replaying local history.", exc)
-                    did_fallback_replay = True
-                    prev_id = None
-                    next_input = _build_replay_history_steps(prior_messages, user_message)
-                    for ev_kind, payload in _run_one_streaming_round(
-                        client,
-                        model=model,
-                        system_instruction=system_instruction,
-                        payload_input=next_input,
-                        previous_interaction_id=None,
-                    ):
-                        if ev_kind == "text":
-                            all_text_parts.append(payload)
-                            yield {"type": "text_delta", "text": payload}
-                        elif ev_kind == "round_done":
-                            round_result = payload
-                else:
-                    raise
-
-            if round_result is None:
-                break
-
-            if round_result.get("interaction_id"):
-                prev_id = round_result["interaction_id"]
-
-            fcalls = round_result.get("function_calls") or []
-            if not fcalls:
-                break
-
-            # Execute every requested tool and build function_result blocks for the next turn
-            result_blocks: list[dict[str, Any]] = []
-            for fc in fcalls:
-                fname = str(fc.get("name") or "")
-                fcall_id = str(fc.get("id") or "")
-                fargs = fc.get("arguments") or {}
-                label = coach_tools.TOOL_FRIENDLY_LABELS.get(fname, f"Running {fname}")
-
-                yield {"type": "tool_start", "name": fname, "label": label}
-                raw_res, res_text = coach_tools.execute_tool(fname, fargs)
-                ok = not (isinstance(raw_res, dict) and raw_res.get("error"))
-                summary = _summarize_tool_result(fname, raw_res)
-                tool_entry = {"name": fname, "label": label, "ok": ok, "summary": summary}
-                tool_call_log.append(tool_entry)
-                yield {"type": "tool_end", **tool_entry}
-
-                result_blocks.append(
-                    {
-                        "type": "function_result",
-                        "name": fname,
-                        "call_id": fcall_id,
-                        "result": [{"type": "text", "text": res_text}],
-                    }
+                    prior_messages=prior_messages,
+                    user_message=user_message,
+                    previous_interaction_id=session.get("last_interaction_id") if idx == 0 else None,
                 )
+                if target["provider"] == "gemini"
+                else _stream_openai_session(
+                    target,
+                    system_instruction=system_instruction,
+                    prior_messages=prior_messages,
+                    user_message=user_message,
+                )
+            )
 
-            next_input = result_blocks
+            turn_done: dict[str, Any] | None = None
+            for ev in gen:
+                if ev["type"] == "_turn_complete":
+                    turn_done = ev
+                else:
+                    if ev["type"] == "text_delta":
+                        streamed_any_text = True
+                    yield ev
 
-        final_text = "".join(all_text_parts).strip()
-        if not final_text:
-            final_text = "I checked your data, but didn't produce a text reply. Please try asking again."
+            if turn_done is not None:
+                final_text = turn_done["text"] or (
+                    "I checked your training data, but didn't produce a text reply. Please try asking again."
+                )
+                saved_msg = chat_db.add_message(
+                    session_id,
+                    "assistant",
+                    final_text,
+                    tool_calls=turn_done["tool_calls"],
+                )
+                chat_db.update_session(session_id, last_interaction_id=turn_done.get("last_interaction_id"))
+                yield {
+                    "type": "done",
+                    "session_id": session_id,
+                    "title": new_title,
+                    "message": saved_msg,
+                    "tool_calls": turn_done["tool_calls"],
+                    "provider": target["provider"],
+                    "model": target["model"],
+                }
+                return
+        except Exception as exc:
+            last_error = str(exc)
+            logger.warning("Chat failed on %s (%s): %s", target["provider"], target["model"], exc)
+            if not streamed_any_text and (_is_transient_rate_error(exc) or "404" in last_error):
+                continue
+            yield {"type": "error", "error": last_error}
+            return
 
-        saved_msg = chat_db.add_message(
-            session_id,
-            "assistant",
-            final_text,
-            tool_calls=tool_call_log,
-        )
-        chat_db.update_session(session_id, last_interaction_id=prev_id)
-
-        yield {
-            "type": "done",
-            "session_id": session_id,
-            "title": new_title,
-            "message": saved_msg,
-            "tool_calls": tool_call_log,
-        }
-    except Exception as exc:
-        logger.exception("Coach chat turn failed")
-        yield {"type": "error", "error": str(exc)}
+    yield {
+        "type": "error",
+        "error": (
+            f"The AI provider is currently rate-limited or busy ({last_error}). "
+            "Wait a moment and retry, switch to a free Groq/OpenRouter key in Settings, "
+            "or use the 'Copy Coaching Brief' button to paste into free web chat."
+        ),
+    }
 
 
 def _summarize_tool_result(name: str, res: Any) -> str:
     """Create a short, human-readable pill summary for a completed tool call."""
     if isinstance(res, dict) and res.get("error"):
         return f"Error: {str(res['error'])[:80]}"
+    if name == "get_coaching_brief" and isinstance(res, dict):
+        r = res.get("readiness") or {}
+        return (
+            f"Loaded brief: eFTP {r.get('effective_ftp')} W ({r.get('effective_ftp_w_per_kg')} W/kg) · "
+            f"TSB {r.get('tsb')} · {res.get('recent_activities_count', 0)} recent ride(s)"
+        )
     if name == "get_current_readiness" and isinstance(res, dict):
         return f"eFTP {res.get('effective_ftp')} W ({res.get('effective_ftp_w_per_kg')} W/kg) · TSB {res.get('tsb')}"
     if name == "get_recent_activities" and isinstance(res, dict):

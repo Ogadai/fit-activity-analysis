@@ -133,7 +133,7 @@ http://localhost:8050/sse
 ```
 
 Available MCP tools and resources:
-- **Tools:** `get_training_playbook`, `get_current_readiness`, `get_recent_activities`, `get_activity_timeline`, `sync_activities_now`, `sync_intervals_now`, `sync_strava_now`, `query_training_database`, `save_training_plan`, `get_training_plan`, `update_training_plan`, `save_athlete_note`, `get_athlete_notes`, `update_athlete_note`, `get_zwift_workout_guide`, `save_zwift_workout`, `list_zwift_workouts`
+- **Tools:** `get_coaching_brief`, `get_training_playbook`, `get_current_readiness`, `get_recent_activities`, `get_activity_timeline`, `sync_activities_now`, `sync_intervals_now`, `sync_strava_now`, `query_training_database`, `save_training_plan`, `get_training_plan`, `update_training_plan`, `save_athlete_note`, `get_athlete_notes`, `update_athlete_note`, `get_zwift_workout_guide`, `save_zwift_workout`, `list_zwift_workouts`
 - **Resources:** `coach://playbook`, `coach://status-summary`, `coach://training-plan`, `coach://athlete-notes`, `coach://zwift-zwo-guide`
 - **Prompts:** `daily_coaching_check`, `create_zwift_workout`
 
@@ -200,7 +200,7 @@ Available MCP tools and resources:
    - **Advanced Params → Function Calling:** `Native` *(required for multi-step tool chains like reading readiness and then calling `save_training_plan()`)*
    - **System Prompt:**
      ```text
-     You are my personal AI cycling coach. Whenever I ask for cycling or Zwift training advice, session recommendations, training plans, or recovery guidance, ALWAYS call get_training_playbook(), get_current_readiness(), get_recent_activities(days=10), get_training_plan(), and get_athlete_notes() first. Base all target wattages on my rolling effective_ftp and heart rate caps on effective_max_hr. Whenever you create or revise a training plan, call save_training_plan() (or update_training_plan()) to store it in the database. Whenever I share schedule constraints, injuries, or preferences, save them with save_athlete_note(). Whenever I ask you to create or save a Zwift workout file (.zwo), call get_zwift_workout_guide() first, design a fun and engaging workout with well-timed <textevent> in-ride messages that explain the purpose/benefits and entertain and motivate the rider, and save it with save_zwift_workout(filename, zwo_xml). If save_zwift_workout() reports validation errors, fix them and retry until saved.
+     You are my personal AI cycling coach. Whenever I ask for cycling or Zwift training advice, session recommendations, training plans, or recovery guidance, ALWAYS call get_coaching_brief(days=10) first (it loads my playbook, readiness/CTL/ATL/TSB/FTP, recent rides, active training plan, and athlete notes in a single call). Base all target wattages on my rolling effective_ftp and heart rate caps on effective_max_hr. Whenever you create or revise a training plan, call save_training_plan() (or update_training_plan()) to store it in the database. Whenever I share schedule constraints, injuries, or preferences, save them with save_athlete_note(). Whenever I ask you to create or save a Zwift workout file (.zwo), call get_zwift_workout_guide() first, design a fun and engaging workout with well-timed <textevent> in-ride messages that explain the purpose/benefits and entertain and motivate the rider, and save it with save_zwift_workout(filename, zwo_xml). If save_zwift_workout() reports validation errors, fix them and retry until saved.
      ```
    Save the model and select **Cycling Coach** for mobile and desktop coaching chats.
 

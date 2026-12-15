@@ -635,11 +635,114 @@ def compute_archive_analytics(
     }
 
 
-def build_playbook_prompt(analytics: dict[str, Any]) -> str:
+def export_compact_rides_csv(max_rows: int = 1200) -> str:
+    """
+    Export a clean, compact ride-by-ride CSV from ``cycling.db`` enriched with daily
+    CTL/ATL/TSB — ideal for attaching to Gemini ``code_execution`` or Free Web Chat
+    (ChatGPT / Gemini / Claude Code Interpreter).
+    """
+    app_db.init_db()
+    with closing(app_db.get_connection()) as conn:
+        rows = conn.execute(
+            """
+            SELECT *
+            FROM activities
+            WHERE activity_date_iso IS NOT NULL
+            ORDER BY activity_date_iso ASC, "Activity ID" ASC
+            """
+        ).fetchall()
+
+    if not rows:
+        return ""
+
+    df = pd.DataFrame([dict(r) for r in rows])
+    if len(df) > max_rows:
+        df = df.tail(max_rows).reset_index(drop=True)
+
+    load = app_db.compute_training_load()
+    load_by_date = {
+        str(item["date"]): item for item in (load.get("history") or []) if item.get("date")
+    }
+
+    moving = pd.to_numeric(df.get("Moving Time"), errors="coerce")
+    elapsed = pd.to_numeric(df.get("Elapsed Time"), errors="coerce")
+    dur_min = (moving.fillna(elapsed) / 60.0).round(1)
+
+    out = pd.DataFrame(
+        {
+            "date": df["activity_date_iso"].astype(str),
+            "name": df["Activity Name"].fillna("").astype(str).str.replace(",", " ", regex=False).str.slice(0, 48),
+            "type": df["Activity Type"].fillna("").astype(str),
+            "dur_min": dur_min,
+            "dist_km": pd.to_numeric(df.get("Distance"), errors="coerce").round(1),
+            "elev_m": pd.to_numeric(df.get("Elevation Gain"), errors="coerce").round(0),
+            "avg_w": pd.to_numeric(df.get("Average Watts"), errors="coerce").round(0),
+            "np_w": pd.to_numeric(df.get("normalized_power"), errors="coerce").round(0),
+            "if": pd.to_numeric(df.get("intensity_factor"), errors="coerce").round(2),
+            "vi": pd.to_numeric(df.get("variability_index"), errors="coerce").round(2),
+            "tss": pd.to_numeric(df.get("tss"), errors="coerce").round(0),
+            "avg_hr": pd.to_numeric(df.get("Average Heart Rate"), errors="coerce").round(0),
+            "max_hr": pd.to_numeric(df.get("Max Heart Rate"), errors="coerce").round(0),
+            "z1_pct": pd.to_numeric(df.get("pwr_z1_pct"), errors="coerce").round(1),
+            "z2_pct": pd.to_numeric(df.get("pwr_z2_pct"), errors="coerce").round(1),
+            "z3_pct": pd.to_numeric(df.get("pwr_z3_pct"), errors="coerce").round(1),
+            "z4_pct": pd.to_numeric(df.get("pwr_z4_pct"), errors="coerce").round(1),
+            "z5p_pct": pd.to_numeric(df.get("pwr_z5_plus_pct"), errors="coerce").round(1),
+            "p1m_w": pd.to_numeric(df.get("peak_1m_w"), errors="coerce").round(0),
+            "p5m_w": pd.to_numeric(df.get("peak_5m_w"), errors="coerce").round(0),
+            "p20m_w": pd.to_numeric(df.get("peak_20m_w"), errors="coerce").round(0),
+            "hiit_surges": pd.to_numeric(df.get("hiit_surges_count"), errors="coerce").round(0),
+            "decoupling_pct": pd.to_numeric(df.get("aerobic_decoupling_pct"), errors="coerce").round(1),
+            "climb_pct": pd.to_numeric(df.get("climbing_time_pct"), errors="coerce").round(1),
+            "eftp_w": pd.to_numeric(df.get("effective_ftp"), errors="coerce").round(0),
+            "ctl": df["activity_date_iso"].map(lambda d: load_by_date.get(str(d), {}).get("ctl")),
+            "atl": df["activity_date_iso"].map(lambda d: load_by_date.get(str(d), {}).get("atl")),
+            "tsb": df["activity_date_iso"].map(lambda d: load_by_date.get(str(d), {}).get("tsb")),
+        }
+    )
+    return out.to_csv(index=False)
+
+
+def _compact_analytics_for_small_tpm(analytics: dict[str, Any]) -> dict[str, Any]:
+    """Keep the correlation dossier concise for free-tier APIs with tighter TPM limits (e.g. Groq)."""
+    compact = dict(analytics)
+    corrs = analytics.get("lag_correlations_training_vs_subsequent_gains") or {}
+    compact["lag_correlations_training_vs_subsequent_gains"] = {
+        k: v[:8] for k, v in corrs.items()
+    }
+    monthly = analytics.get("monthly_trajectory_last_24m") or []
+    compact["monthly_trajectory_last_24m"] = monthly[-12:]
+    return compact
+
+
+def build_playbook_prompt(
+    analytics: dict[str, Any],
+    *,
+    compact: bool = False,
+    rides_csv: str | None = None,
+    code_execution_hint: bool = False,
+) -> str:
     """Build the dedicated correlation-analysis prompt from the computed archive dossier."""
     ov = analytics.get("overview", {})
     name = ov.get("athlete_name") or "this athlete"
-    dossier_json = json.dumps(analytics, indent=2)
+    payload = _compact_analytics_for_small_tpm(analytics) if compact else analytics
+    dossier_json = json.dumps(payload, indent=None if compact else 2)
+
+    code_exec_block = ""
+    if code_execution_hint:
+        code_exec_block = (
+            "\n**Code Execution Instructions:** You have Python code execution available! "
+            "In addition to the pre-computed correlation dossier below, use Python (`pandas` / `numpy`) "
+            "to inspect the ride-by-ride CSV data and test deeper athlete-specific hypotheses — such as:\n"
+            "- Comparing ride styles (e.g., Zwift races / high-VI group rides vs. structured ERG intervals vs. steady Z2 endurance)\n"
+            "- Checking consistency streaks (consecutive active weeks vs. gaps) and multi-variable effects on eFTP and Efficiency Factor (NP / Avg HR)\n"
+            "- Identifying seasonal patterns or diminishing-return thresholds in weekly TSS / hours\n"
+            "Verify every statistic with Python before citing it in the final Playbook.\n"
+        )
+
+    csv_section = ""
+    if rides_csv:
+        csv_section = f"\n---\n### Ride-by-Ride Historical CSV (For Python Code Execution Analysis)\n```csv\n{rides_csv.strip()}\n```\n"
 
     return f"""Please analyse the complete historical cycling dataset below for **{name}** and write their
 **Personal Cycling Playbook** (`playbook.md`).
@@ -647,7 +750,7 @@ def build_playbook_prompt(analytics: dict[str, Any]) -> str:
 Your core mission is to uncover **what specific training patterns historically preceded subsequent
 improvements in performance** (higher rolling eFTP, stronger 5-min and 20-min power peaks, and better
 aerobic Efficiency Factor / lower decoupling) versus what led to plateaus, stagnation, or fatigue for
-**this specific athlete**.
+**this specific athlete**.{code_exec_block}
 
 Write the playbook in clean, engaging Markdown with these exact sections:
 
@@ -685,23 +788,56 @@ Write the playbook in clean, engaging Markdown with these exact sections:
 ```json
 {dossier_json}
 ```
-"""
+{csv_section}"""
+
+
+def build_clipboard_playbook_prompt() -> dict[str, Any]:
+    """Build a standalone copy-paste Playbook prompt for zero-API-key Free Web Chat users."""
+    cfg = desktop_settings.apply_settings_to_runtime()
+    analytics = compute_archive_analytics(
+        athlete_name=str(cfg.get("athlete_name") or "Athlete"),
+        weight_kg=float(cfg.get("weight_kg") or 75.0),
+    )
+    if not analytics.get("has_data"):
+        raise ValueError(
+            "No cycling activities found in your local database yet. "
+            "Import your unzipped Zwift archive or sync from Intervals.icu first."
+        )
+    body = build_playbook_prompt(analytics, compact=False, code_execution_hint=True)
+    full_prompt = (
+        f"{PLAYBOOK_SYSTEM_INSTRUCTION.strip()}\n\n"
+        "*(Tip: If I attached `cycling_archive.csv` alongside this prompt, load it with Python / "
+        "Code Interpreter to perform deeper exploratory analysis on top of the pre-computed dossier below.)*\n\n"
+        f"---\n\n{body}"
+    )
+    ov = analytics["overview"]
+    return {
+        "prompt": full_prompt,
+        "rides_analyzed": ov["total_rides"],
+        "blocks_analyzed": analytics["training_blocks_analyzed"],
+    }
 
 
 def generate_playbook(
     api_key: str | None = None,
     model: str | None = None,
+    provider: str | None = None,
 ) -> dict[str, Any]:
     """
-    Compute the athlete's historical correlation dossier, call Gemini (Interactions API)
-    to synthesize ``playbook.md``, save it to ``PLAYBOOK_PATH``, and return metadata + text.
+    Compute the athlete's historical correlation dossier, call the configured AI provider
+    (Groq, Gemini with ``code_execution`` + ride CSV, OpenRouter, or Custom/Ollama)
+    with retry/fallback to synthesize ``playbook.md``, save it to ``PLAYBOOK_PATH``,
+    and return metadata + text.
     """
-    cfg = desktop_settings.apply_settings_to_runtime()
-    resolved_key = (api_key or cfg.get("gemini_api_key") or "").strip()
-    if not resolved_key:
-        raise ValueError("Gemini API key is required to generate your personal Playbook.")
+    from desktop import gemini_coach
 
-    resolved_model = (model or cfg.get("playbook_model") or cfg.get("gemini_model") or desktop_settings.DEFAULT_MODEL_ID).strip()
+    cfg = desktop_settings.apply_settings_to_runtime()
+    resolved_provider = (provider or cfg.get("ai_provider") or desktop_settings.DEFAULT_PROVIDER_ID).strip().lower()
+    if resolved_provider == "web_only":
+        raise ValueError(
+            "You are in Free Web Chat Mode. Click 'Export CSV' + 'Copy Prompt', paste into "
+            "free Gemini/ChatGPT/Claude, then click 'Edit / Paste' to save the Playbook here!"
+        )
 
     analytics = compute_archive_analytics(
         athlete_name=str(cfg.get("athlete_name") or "Athlete"),
@@ -713,27 +849,30 @@ def generate_playbook(
             "Import your unzipped Zwift archive or sync from Intervals.icu first."
         )
 
-    from google import genai
-
-    client = genai.Client(api_key=resolved_key)
-    prompt = build_playbook_prompt(analytics)
-
-    interaction = client.interactions.create(
-        model=resolved_model,
-        system_instruction=PLAYBOOK_SYSTEM_INSTRUCTION,
-        input=prompt,
-        store=False,
+    use_code_exec = resolved_provider == "gemini"
+    use_compact = resolved_provider in ("groq", "openrouter", "custom")
+    rides_csv = export_compact_rides_csv(max_rows=600) if use_code_exec else None
+    prompt = build_playbook_prompt(
+        analytics,
+        compact=use_compact,
+        rides_csv=rides_csv,
+        code_execution_hint=use_code_exec,
     )
 
-    playbook_text = (interaction.output_text or "").strip()
-    if not playbook_text:
-        raise RuntimeError("Gemini returned an empty response while generating the playbook.")
+    playbook_text, used_provider, used_model = gemini_coach.generate_text_once(
+        PLAYBOOK_SYSTEM_INSTRUCTION,
+        prompt,
+        provider=resolved_provider,
+        model=model or cfg.get("playbook_model") or None,
+        api_key=api_key,
+        enable_code_execution=use_code_exec,
+    )
 
-    # Add a subtle metadata footer so the user and coach know when & on how many rides it was generated
     ov = analytics["overview"]
+    code_note = " with Python code execution" if (use_code_exec and used_provider == "gemini") else ""
     footer = (
         f"\n\n---\n"
-        f"*Generated on {datetime.now().strftime('%Y-%m-%d %H:%M')} using {resolved_model} "
+        f"*Generated on {datetime.now().strftime('%Y-%m-%d %H:%M')} using {used_provider}/{used_model}{code_note} "
         f"from {ov['total_rides']} rides ({ov['first_ride_date']} to {ov['last_ride_date']}, "
         f"{analytics['training_blocks_analyzed']} rolling 4-week blocks analysed; weight {ov['weight_kg']} kg).*\n"
     )
@@ -747,7 +886,9 @@ def generate_playbook(
     return {
         "saved": True,
         "path": str(playbook_path),
-        "model": resolved_model,
+        "provider": used_provider,
+        "model": used_model,
+        "code_execution_used": bool(use_code_exec and used_provider == "gemini"),
         "rides_analyzed": ov["total_rides"],
         "blocks_analyzed": analytics["training_blocks_analyzed"],
         "playbook_markdown": playbook_text,

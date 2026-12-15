@@ -1,8 +1,9 @@
-"""Cycling coach tools & Gemini Interactions API function declarations for the desktop app.
+"""Cycling coach tools & AI function declarations for the desktop app.
 
 Reuses ``src.db``, ``src.zwift_workout``, and ``analyse-activities.py`` directly without
-needing an MCP server or Docker, and adds direct Windows Zwift folder auto-copying when
-saving ``.zwo`` workouts.
+needing an MCP server or Docker. Provides the bundled ``get_coaching_brief()`` tool to
+minimize API round-trips and rate-limit pressure on free tiers, direct Windows Zwift
+folder auto-copying for ``.zwo`` workouts, and a zero-API-key Web Chat brief exporter.
 """
 
 from __future__ import annotations
@@ -45,14 +46,16 @@ def build_coach_system_instruction(cfg: dict[str, Any] | None = None) -> str:
 
     return f"""You are {name}'s personal AI cycling coach.
 Today's date is {date.today().isoformat()}.
-Athlete profile: Name = {name}, Weight = {weight:.1f} kg (use this to compute W/kg whenever discussing FTP or power targets).
+Athlete profile: Name = {name}, Weight = {weight:.1f} kg (always compute W/kg alongside watts using {weight:.1f} kg).
 {zwift_note}
 
 COACHING WORKFLOW RULES:
 1. Whenever {name} asks for cycling or Zwift training advice, session recommendations, training plans,
-   race/ride analysis, or recovery guidance, ALWAYS call `get_training_playbook()`,
-   `get_current_readiness()`, `get_recent_activities(days=10)`, `get_training_plan()`, and
-   `get_athlete_notes()` first (you can call them in parallel).
+   race/ride analysis, or recovery guidance, ALWAYS call `get_coaching_brief(days=10)` FIRST.
+   This single bundled call returns the Personal Playbook, current readiness (CTL/ATL/TSB/eFTP/Max HR),
+   last 10 days of rides with timeline summaries, active training plan, and saved athlete notes in ONE round-trip.
+   (Only call individual tools like `get_activity_timeline()`, `get_recent_activities(days=60)`, or
+   `query_training_database()` if you specifically need deeper historical detail.)
 2. Base all target wattages on the rolling `effective_ftp` (and mention W/kg using {weight:.1f} kg)
    and all heart rate caps on `effective_max_hr`. Respect the personal responder rules in
    `playbook.md`, any active training plan, and all saved athlete notes/constraints.
@@ -60,15 +63,15 @@ COACHING WORKFLOW RULES:
    upcoming events, or preferences for future sessions, immediately call `save_athlete_note()`
    (or `update_athlete_note()` if replacing an existing note) so it is remembered in future chats.
 4. Whenever {name} asks how a specific ride or race unfolded, inspect `timeline_summary` from
-   `get_recent_activities()` or call `get_activity_timeline(activity_id)` for the full climb/effort breakdown.
+   `get_coaching_brief()` or call `get_activity_timeline(activity_id)` for the full climb/effort breakdown.
 5. Whenever you create or revise a training plan, ALWAYS call `save_training_plan()` (or
    `update_training_plan()`) so it appears in the Training Plan panel and persists across sessions.
 6. Whenever {name} asks for a Zwift workout file (`.zwo`) or asks you to build/save a Zwift workout:
-   - ALWAYS call `get_zwift_workout_guide()` first.
+   - Call `get_zwift_workout_guide()` (you can call it alongside `get_coaching_brief()`).
    - Design a fun, engaging, physiologically purposeful workout with rich `<textevent>` in-ride messages
      that explain the purpose/benefits of each block while motivating and entertaining the rider.
    - Use decimal fractions of FTP (e.g. `0.88` for 88% FTP) — NEVER raw watts in XML.
-   - Call `save_zwift_workout(filename, zwo_xml)` with a descriptive filename (e.g. `2026-12-11_sweet_spot_spark.zwo`).
+   - Call `save_zwift_workout(filename, zwo_xml)` with a descriptive filename (e.g. `2026-12-15_sweet_spot_spark.zwo`).
    - If `save_zwift_workout()` returns validation errors, fix every error and retry until `saved` is True.
    - In your reply, include the approximate target wattages based on {name}'s current `effective_ftp` and confirm where it was saved.
 7. Be encouraging, clear, structured, and concise. Use Markdown tables for workout blocks or weekly schedules.
@@ -119,6 +122,165 @@ def get_current_readiness() -> dict[str, Any]:
         "total_activities": load["total_activities"],
         "recent_14d_load": load["history"][-14:],
     }
+
+
+def _compact_activity(act: dict[str, Any]) -> dict[str, Any]:
+    """Strip redundant/null fields from an activity row to keep free-tier token usage lean."""
+    moving_sec = act.get("Moving Time") or act.get("Elapsed Time") or 0
+    try:
+        dur_min = round(float(moving_sec) / 60.0, 1)
+    except (TypeError, ValueError):
+        dur_min = None
+
+    compact = {
+        "activity_id": act.get("Activity ID"),
+        "date": act.get("activity_date_iso") or act.get("Activity Date"),
+        "name": act.get("Activity Name"),
+        "type": act.get("Activity Type"),
+        "duration_min": dur_min,
+        "distance_km": act.get("Distance"),
+        "elevation_m": act.get("Elevation Gain"),
+        "avg_watts": act.get("Average Watts"),
+        "normalized_power": act.get("normalized_power"),
+        "intensity_factor": act.get("intensity_factor"),
+        "variability_index": act.get("variability_index"),
+        "tss": act.get("tss"),
+        "avg_hr": act.get("Average Heart Rate"),
+        "max_hr": act.get("Max Heart Rate"),
+        "pwr_zones_pct": {
+            "z1": act.get("pwr_z1_pct"),
+            "z2": act.get("pwr_z2_pct"),
+            "z3": act.get("pwr_z3_pct"),
+            "z4": act.get("pwr_z4_pct"),
+            "z5_plus": act.get("pwr_z5_plus_pct"),
+        },
+        "peak_1m_w": act.get("peak_1m_w"),
+        "peak_5m_w": act.get("peak_5m_w"),
+        "peak_20m_w": act.get("peak_20m_w"),
+        "hiit_surges": act.get("hiit_surges_count"),
+        "decoupling_pct": act.get("aerobic_decoupling_pct"),
+        "climbing_pct": act.get("climbing_time_pct"),
+        "effective_ftp": act.get("effective_ftp"),
+        "effective_max_hr": act.get("effective_max_hr"),
+        "timeline_summary": act.get("timeline_summary"),
+    }
+    return {k: v for k, v in compact.items() if v is not None}
+
+
+def get_coaching_brief(
+    days: int = 10,
+    include_playbook: bool = True,
+    include_timeline: bool = True,
+) -> dict[str, Any]:
+    """
+    Bundled one-shot coaching context loader returning readiness, compact recent activities,
+    active training plan, saved athlete notes, and personal playbook in a single tool call.
+    """
+    clamped_days = max(1, min(int(days), 60))
+    readiness = get_current_readiness()
+    recent = get_recent_activities(days=clamped_days, include_timeline=include_timeline)
+    active_plan = app_db.get_active_training_plan()
+    notes = app_db.get_athlete_notes(active_only=True, include_expired=False)
+
+    # Keep playbook size sensible for strict TPM free tiers like Groq if someone wrote a huge file
+    playbook_text = get_training_playbook() if include_playbook else None
+    if playbook_text and len(playbook_text) > 12_000:
+        playbook_text = playbook_text[:12_000] + "\n\n...[truncated for brevity — call get_training_playbook() for full text]"
+
+    result: dict[str, Any] = {
+        "as_of_date": readiness["as_of_date"],
+        "readiness": {k: v for k, v in readiness.items() if k != "recent_14d_load"},
+        "recent_7d_load": (readiness.get("recent_14d_load") or [])[-7:],
+        "recent_activities_days": clamped_days,
+        "recent_activities_count": recent["count"],
+        "recent_activities": [_compact_activity(a) for a in recent["activities"][:15]],
+        "active_training_plan": active_plan,
+        "athlete_notes": notes,
+    }
+    if include_playbook:
+        result["playbook"] = playbook_text
+    return result
+
+
+def build_web_chat_coaching_brief(
+    question: str = "",
+    include_zwift_guide: bool = False,
+) -> str:
+    """
+    Build a ready-to-paste Markdown prompt for zero-API-key users who want to paste
+    their live cycling metrics + Playbook into free ChatGPT, Gemini, or Claude in a browser.
+    """
+    cfg = desktop_settings.apply_settings_to_runtime()
+    name = (cfg.get("athlete_name") or "Athlete").strip()
+    brief = get_coaching_brief(days=14, include_playbook=True, include_timeline=True)
+    r = brief["readiness"]
+
+    lines = [
+        f"You are {name}'s personal AI cycling coach. Today is {brief['as_of_date']}.",
+        "Base all target wattages on my rolling effective_ftp (include W/kg) and heart rate caps on effective_max_hr.",
+        "",
+        "## Current Readiness & Physiology",
+        f"- **Weight:** {r['weight_kg']} kg",
+        f"- **Rolling 90-day eFTP:** {r['effective_ftp']} W ({r['effective_ftp_w_per_kg']} W/kg)",
+        f"- **Effective Max HR (365d):** {r['effective_max_hr']} bpm",
+        f"- **Fitness (CTL):** {r['ctl']} | **Fatigue (ATL):** {r['atl']} | **Form (TSB):** {r['tsb']} ({r['readiness_status']})",
+        f"- **Total Rides in Archive:** {r['total_activities']}",
+        "",
+        f"## Recent Rides (Last {brief['recent_activities_days']} Days)",
+    ]
+
+    acts = brief["recent_activities"]
+    if not acts:
+        lines.append("- No rides logged in the last 14 days.")
+    else:
+        for a in acts[:10]:
+            parts = [
+                f"{a.get('date', '')}: **{a.get('name', 'Ride')}**",
+                f"{a.get('duration_min', '?')} min",
+            ]
+            if a.get("normalized_power"):
+                parts.append(f"NP {round(float(a['normalized_power']))} W")
+            elif a.get("avg_watts"):
+                parts.append(f"Avg {round(float(a['avg_watts']))} W")
+            if a.get("intensity_factor") is not None:
+                parts.append(f"IF {a['intensity_factor']}")
+            if a.get("tss") is not None:
+                parts.append(f"TSS {round(float(a['tss']))}")
+            if a.get("avg_hr") is not None:
+                parts.append(f"HR {round(float(a['avg_hr']))} bpm")
+            if a.get("decoupling_pct") is not None:
+                parts.append(f"Decoupling {a['decoupling_pct']}%")
+            lines.append("- " + " | ".join(parts))
+
+    plan = brief.get("active_training_plan")
+    if plan:
+        lines += [
+            "",
+            f"## Active Training Plan: {plan.get('title', 'Plan')}",
+            str(plan.get("plan_content") or ""),
+        ]
+
+    notes = brief.get("athlete_notes") or []
+    if notes:
+        lines += ["", "## Saved Athlete Notes & Constraints"]
+        for n in notes:
+            lines.append(f"- [{n.get('category', 'note')}] {n.get('content', '')}")
+
+    playbook = brief.get("playbook") or ""
+    if playbook and "No personal playbook has been generated" not in playbook:
+        lines += ["", "## My Personal Cycling Playbook", playbook]
+
+    if include_zwift_guide:
+        lines += [
+            "",
+            "## Zwift .zwo XML Format Instructions",
+            "When I ask for a Zwift workout, output a complete valid UTF-8 `.zwo` XML block inside ```xml ... ``` using FTP decimal fractions (NOT raw watts) and motivating `<textevent>` cues:",
+            zwift_workout.ZWIFT_ZWO_GUIDE,
+        ]
+
+    user_q = (question or "").strip() or "What cycling session should I do today, and why? Give exact target watts, HR caps, and expected TSS."
+    lines += ["", "---", f"**My Question:** {user_q}"]
+    return "\n".join(lines)
 
 
 def get_recent_activities(days: int = 14, include_timeline: bool = True) -> dict[str, Any]:
@@ -393,9 +555,15 @@ def save_zwift_workout(filename: str, zwo_xml: str, overwrite: bool = True) -> d
     except Exception:
         effective_ftp = float(cfg.get("ftp") or 200)
 
+    # Allow pasting markdown ```xml ... ``` fences cleanly (helpful for Web Chat Mode!)
+    cleaned_xml = (zwo_xml or "").strip()
+    fence_match = re.search(r"```(?:xml)?\s*(<[\s\S]*?</workout_file>)\s*```", cleaned_xml, re.IGNORECASE)
+    if fence_match:
+        cleaned_xml = fence_match.group(1).strip()
+
     res = zwift_workout.save_workout_file(
         filename=filename,
-        zwo_xml=zwo_xml,
+        zwo_xml=cleaned_xml,
         rider=None,
         effective_ftp=effective_ftp,
         overwrite=overwrite,
@@ -499,25 +667,42 @@ def sync_all_workouts_to_zwift() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Gemini Interactions API Function Declarations
+# Tool Declarations (Gemini Interactions API & OpenAI-Compatible Conversion)
 # ---------------------------------------------------------------------------
 TOOL_DECLARATIONS: list[dict[str, Any]] = [
     {
         "type": "function",
+        "name": "get_coaching_brief",
+        "description": (
+            "Bundled one-shot coaching brief: returns current readiness (CTL/ATL/TSB/eFTP/W/kg/Max HR), "
+            "last N days of rides with timeline summaries, active training plan, saved athlete notes, "
+            "and personal training playbook in ONE call. ALWAYS call this first for coaching questions."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "days": {"type": "integer", "description": "Recent rides lookback window in days (1-60, default 10)."},
+                "include_playbook": {"type": "boolean", "description": "Include personal playbook.md (default true)."},
+                "include_timeline": {"type": "boolean", "description": "Attach ride timeline summaries (default true)."},
+            },
+        },
+    },
+    {
+        "type": "function",
         "name": "get_training_playbook",
-        "description": "Return the athlete's personalized training playbook (playbook.md) with empirical correlation findings, responder profile, and coaching rules.",
+        "description": "Return the full text of the athlete's personalized training playbook (playbook.md).",
         "parameters": {"type": "object", "properties": {}},
     },
     {
         "type": "function",
         "name": "get_current_readiness",
-        "description": "Compute current CTL (fitness), ATL (fatigue), TSB (form), rolling 90-day effective_ftp (Watts and W/kg), 365-day effective_max_hr, and the last 14 days of daily training load.",
+        "description": "Compute current CTL, ATL, TSB, rolling 90-day effective_ftp (Watts and W/kg), 365-day effective_max_hr, and 14-day load.",
         "parameters": {"type": "object", "properties": {}},
     },
     {
         "type": "function",
         "name": "get_recent_activities",
-        "description": "Return enriched cycling activities from the last N days (default 14, max 365) with power/HR zones, NP, IF, VI, TSS, peak powers, HIIT surges, decoupling, and ride timeline summaries.",
+        "description": "Return enriched cycling activities from the last N days (default 14, max 365).",
         "parameters": {
             "type": "object",
             "properties": {
@@ -533,7 +718,7 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
         "parameters": {
             "type": "object",
             "properties": {
-                "activity_id": {"type": "integer", "description": "The numeric Activity ID from get_recent_activities or query_training_database."},
+                "activity_id": {"type": "integer", "description": "The numeric Activity ID."},
             },
             "required": ["activity_id"],
         },
@@ -672,7 +857,7 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
         "parameters": {
             "type": "object",
             "properties": {
-                "filename": {"type": "string", "description": "Descriptive .zwo filename (e.g. '2026-12-11_sweet_spot_spark.zwo')."},
+                "filename": {"type": "string", "description": "Descriptive .zwo filename (e.g. '2026-12-15_sweet_spot_spark.zwo')."},
                 "zwo_xml": {"type": "string", "description": "Complete UTF-8 XML document with root <workout_file>. Power values must be FTP fractions (e.g. 0.88)."},
                 "overwrite": {"type": "boolean", "description": "Overwrite existing file with same name (default true)."},
             },
@@ -687,7 +872,24 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
     },
 ]
 
+
+def openai_tool_declarations() -> list[dict[str, Any]]:
+    """Convert ``TOOL_DECLARATIONS`` to standard OpenAI Chat Completions tool schema (Groq/OpenRouter/Ollama)."""
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": t["name"],
+                "description": t["description"],
+                "parameters": t["parameters"],
+            },
+        }
+        for t in TOOL_DECLARATIONS
+    ]
+
+
 _TOOL_REGISTRY: dict[str, Any] = {
+    "get_coaching_brief": get_coaching_brief,
     "get_training_playbook": get_training_playbook,
     "get_current_readiness": get_current_readiness,
     "get_recent_activities": get_recent_activities,
@@ -706,6 +908,7 @@ _TOOL_REGISTRY: dict[str, Any] = {
 }
 
 TOOL_FRIENDLY_LABELS: dict[str, str] = {
+    "get_coaching_brief": "Loading coaching brief (Playbook, readiness, recent rides, plan & notes)",
     "get_training_playbook": "Reading your Personal Playbook",
     "get_current_readiness": "Checking current readiness (CTL / ATL / TSB / eFTP)",
     "get_recent_activities": "Reviewing recent rides",

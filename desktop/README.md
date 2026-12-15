@@ -13,7 +13,8 @@ Everything in `desktop/` is completely isolated from the Docker / FastMCP server
    - Python and every library are bundled inside the app.
 2. **Guided 4-Step Setup Wizard**
    - **Profile & Zwift Auto-Detection:** Enter Name, Weight (kg), Max HR, and optional starting FTP. Automatically scans `%LOCALAPPDATA%\Zwift\Workouts`, `Documents\Zwift\Workouts`, and Zwift logs to find their numeric **Zwift User ID** and Custom Workouts folder.
-   - **API Keys:** Paste their own **Google Gemini API key** (with a one-click link to Google AI Studio + "Test Key" button) and **Intervals.icu API key** (with "Test Connection" + optional auto-fill of profile stats).
+   - **AI Provider (Free, No-Card Options):** Choose from **Groq** (free, no credit card, blazing fast — recommended), **Google Gemini** (`gemini-4-hydrogen` / `gemini-3.5-flash-lite` on Free Tier, or `gemini-4-neon` / `carbon` on Pay-As-You-Go), **OpenRouter** (`openrouter/free`), **Custom/Ollama** (local & offline), or **Free Web Chat Mode** (zero API keys — one-click Copy Coaching Brief + Copy Playbook Prompt + Paste `.zwo` into Zwift). Includes automatic retry on rate limits and automatic failover if you save both a Groq and Gemini key!
+   - **Intervals.icu Sync:** Paste their Intervals.icu API key (with "Test Connection" + optional auto-fill of profile stats).
    - **Import Historical Zwift Archive:** Click **Browse Folder...** and point to their unzipped Zwift data export folder (or local `Documents\Zwift\Activities`). Parses every `.fit` / `.fit.gz` chronologically to compute rolling 90-day Morton 3P eFTP, 365-day Max HR, power/HR zones, HIIT surges, peak powers, and aerobic decoupling into a local SQLite database (`%APPDATA%\CyclingCoach\cycling.db`).
    - **Auto-Generated Personal Playbook:** Analyses their historical archive for empirical lag-adjusted correlations between 4-week training blocks and subsequent gains in eFTP, peak power, and aerobic efficiency — then synthesizes a deeply personalized, readable `playbook.md` right inside the app.
 3. **Every-Day Launch**
@@ -61,9 +62,11 @@ $env:CYCLING_COACH_DATA_DIR = ".\desktop\test_data"
 
 > **How to set up your AI Cycling Coach (Windows):**
 > 1. Download and run **`CyclingCoach-Setup.exe`** (if Windows SmartScreen asks, click *More info → Run anyway*).
-> 2. Before opening, grab two free keys:
->    - **Google Gemini API key:** Visit `https://aistudio.google.com/apikey` → **Create API key**.
->    - **Intervals.icu API key:** Visit `https://intervals.icu/settings` → **Developer Settings** → **API Key** (connect Zwift/Garmin/Wahoo directly to Intervals.icu so rides sync cleanly).
+> 2. Before opening, pick **one** free AI option (no credit card needed):
+>    - **Groq (Recommended Free API):** Visit `https://console.groq.com/keys` → **Create API Key** (free, fast, reliable).
+>    - **Or Google Gemini Free Tier:** Visit `https://aistudio.google.com/apikey` → **Create API key** (works with `gemini-4-hydrogen` / `gemini-3.5-flash-lite` with automatic retry).
+>    - **Or Zero-Key Web Chat Mode:** Skip API keys altogether and use the app's one-click **Copy Web Brief** button with free ChatGPT, Gemini, or Claude in your browser!
+>    - **Intervals.icu API key (recommended for auto-sync):** Visit `https://intervals.icu/settings` → **Developer Settings** → **API Key** (connect Zwift/Garmin/Wahoo directly to Intervals.icu so rides sync cleanly).
 >    - **Zwift Ride History (optional but awesome):** Request your data export on `zwift.com`, download the ZIP when ready, and unzip it to a folder on your PC.
 > 3. Launch **AI Cycling Coach** from your Desktop/Start Menu and follow the 4-step wizard!
 > 4. Check out the **My Playbook** tab after setup — it analyses your ride history to show what training actually makes *you* faster.
