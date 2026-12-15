@@ -1,0 +1,537 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Cycling Coach</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- =================================================================== -->
+  <!-- FIRST-RUN SETUP WIZARD                                              -->
+  <!-- =================================================================== -->
+  <div id="wizard-screen" class="wizard-shell hidden" role="main" aria-label="Initial Setup">
+    <div class="wizard-card">
+      <header class="wizard-header">
+        <div class="brand-row">
+          <div class="brand-icon" aria-hidden="true">⚡</div>
+          <div>
+            <h1>AI Cycling Coach</h1>
+            <p class="muted">Personal setup — takes about 2 minutes, no coding required.</p>
+          </div>
+        </div>
+        <ol class="stepper" id="wizard-stepper" aria-label="Setup steps">
+          <li class="step active" data-step="1"><span>1</span> Profile &amp; Zwift</li>
+          <li class="step" data-step="2"><span>2</span> API Keys</li>
+          <li class="step" data-step="3"><span>3</span> Zwift Archive</li>
+          <li class="step" data-step="4"><span>4</span> Playbook</li>
+        </ol>
+      </header>
+
+      <!-- Step 1: Athlete Profile & Zwift Auto-Detection -->
+      <section class="wizard-pane" id="wiz-step-1">
+        <h2>Tell your coach about yourself</h2>
+        <p class="muted">Your weight and physiology help calculate W/kg, heart-rate caps, and accurate starting zones.</p>
+
+        <div class="form-grid">
+          <label class="field">
+            <span>Your Name</span>
+            <input type="text" id="wiz-name" placeholder="e.g. Sam" autocomplete="given-name" />
+          </label>
+          <label class="field">
+            <span>Weight (kg)</span>
+            <input type="number" id="wiz-weight" min="35" max="200" step="0.5" value="75" />
+          </label>
+          <label class="field">
+            <span>Max Heart Rate (bpm)</span>
+            <input type="number" id="wiz-max-hr" min="130" max="225" step="1" value="185" />
+            <small class="hint">Unsure? Roughly <code>220 - age</code>, updated automatically once rides are imported.</small>
+          </label>
+          <label class="field">
+            <span>Estimated FTP (Watts)</span>
+            <input type="number" id="wiz-ftp" min="60" max="550" step="1" value="200" />
+            <small class="hint">Starting fallback only — rolling 90-day eFTP is calculated automatically from your rides.</small>
+          </label>
+        </div>
+
+        <div class="info-box" id="wiz-zwift-box">
+          <div class="info-box-head">
+            <strong>Zwift Custom Workouts Auto-Detection</strong>
+            <button type="button" class="btn btn-sm btn-ghost" id="btn-wiz-redetect-zwift">Re-scan PC</button>
+          </div>
+          <p id="wiz-zwift-status" class="muted">Checking your PC for a Zwift installation...</p>
+          <div class="form-grid compact">
+            <label class="field">
+              <span>Zwift User ID (optional)</span>
+              <input type="text" id="wiz-zwift-id" placeholder="Auto-detected numeric ID" />
+            </label>
+            <label class="field" id="wiz-zwift-picker-wrap">
+              <span>Detected Zwift Profiles</span>
+              <select id="wiz-zwift-profile-select">
+                <option value="">-- Enter manually or skip --</option>
+              </select>
+            </label>
+          </div>
+          <div class="input-with-btn">
+            <input type="text" id="wiz-zwift-dir" placeholder="Zwift Workouts folder (auto-filled when detected)" />
+            <button type="button" class="btn btn-secondary" id="btn-wiz-browse-zwift">Browse...</button>
+          </div>
+          <small class="hint">When configured, any Zwift workout (<code>.zwo</code>) your coach designs is copied straight into Zwift automatically.</small>
+        </div>
+
+        <div class="wizard-footer">
+          <span class="status-msg" id="wiz-step1-msg"></span>
+          <button type="button" class="btn btn-primary" id="btn-wiz-next-1">Continue →</button>
+        </div>
+      </section>
+
+      <!-- Step 2: Gemini & Intervals.icu Keys -->
+      <section class="wizard-pane hidden" id="wiz-step-2">
+        <h2>Connect Gemini AI &amp; Intervals.icu</h2>
+        <p class="muted">Your keys are stored locally on your PC only — nothing is shared with any third-party server.</p>
+
+        <div class="card-panel">
+          <div class="panel-head">
+            <div>
+              <h3>1. Google Gemini API Key <span class="badge badge-req">Required</span></h3>
+              <p class="muted">Powers your personal coach and Playbook analysis.</p>
+            </div>
+            <button type="button" class="btn btn-sm btn-ghost" data-open-url="https://aistudio.google.com/apikey">Get a Gemini Key ↗</button>
+          </div>
+          <div class="input-with-btn">
+            <input type="password" id="wiz-gemini-key" placeholder="Paste your Gemini API key (starts with AIza...)" autocomplete="off" />
+            <button type="button" class="btn btn-secondary" id="btn-wiz-test-gemini">Test Key</button>
+          </div>
+          <div class="form-row-inline">
+            <label class="field inline-field">
+              <span>Coach Model</span>
+              <select id="wiz-model"></select>
+            </label>
+          </div>
+          <div class="status-msg" id="wiz-gemini-status"></div>
+        </div>
+
+        <div class="card-panel">
+          <div class="panel-head">
+            <div>
+              <h3>2. Intervals.icu API Key <span class="badge">Recommended</span></h3>
+              <p class="muted">Automatically syncs your new rides every time you open the app. Go to <strong>Intervals.icu → Settings → Developer Settings</strong>.</p>
+            </div>
+            <button type="button" class="btn btn-sm btn-ghost" data-open-url="https://intervals.icu/settings">Open Intervals.icu ↗</button>
+          </div>
+          <div class="input-with-btn">
+            <input type="password" id="wiz-intervals-key" placeholder="Paste your Intervals.icu API key" autocomplete="off" />
+            <button type="button" class="btn btn-secondary" id="btn-wiz-test-intervals">Test Connection</button>
+          </div>
+          <div class="status-msg" id="wiz-intervals-status"></div>
+          <div id="wiz-intervals-autofill" class="hidden autofill-bar"></div>
+        </div>
+
+        <div class="wizard-footer">
+          <button type="button" class="btn btn-ghost" id="btn-wiz-back-2">← Back</button>
+          <button type="button" class="btn btn-primary" id="btn-wiz-next-2">Continue →</button>
+        </div>
+      </section>
+
+      <!-- Step 3: Import Historical Zwift Archive -->
+      <section class="wizard-pane hidden" id="wiz-step-3">
+        <h2>Import your historical Zwift rides</h2>
+        <p class="muted">
+          Point the app at the <strong>unzipped folder</strong> from your Zwift data export (downloaded from Zwift.com),
+          or your local Windows <code>Documents\Zwift\Activities</code> folder. We'll analyse every <code>.fit</code> file
+          to compute your rolling 90-day eFTP, power zones, HIIT surges, and aerobic decoupling.
+        </p>
+
+        <div class="card-panel">
+          <label class="field">
+            <span>Unzipped Zwift Archive Folder</span>
+            <div class="input-with-btn">
+              <input type="text" id="wiz-archive-path" placeholder="Select the unzipped folder containing your Zwift .fit files..." />
+              <button type="button" class="btn btn-secondary" id="btn-wiz-browse-archive">Browse Folder...</button>
+            </div>
+          </label>
+          <div id="wiz-local-activities-pills" class="quick-pills"></div>
+
+          <div class="action-row">
+            <button type="button" class="btn btn-primary" id="btn-wiz-start-import">Import Rides From Folder</button>
+            <button type="button" class="btn btn-secondary hidden" id="btn-wiz-sync-intervals-init">Or Sync Recent From Intervals.icu</button>
+          </div>
+
+          <div id="wiz-import-progress" class="progress-wrap hidden">
+            <div class="progress-track">
+              <div class="progress-fill" id="wiz-import-bar" style="width: 0%"></div>
+            </div>
+            <p class="progress-text" id="wiz-import-text">Preparing...</p>
+          </div>
+          <div class="status-msg" id="wiz-import-status"></div>
+        </div>
+
+        <div class="wizard-footer">
+          <button type="button" class="btn btn-ghost" id="btn-wiz-back-3">← Back</button>
+          <div class="btn-group">
+            <button type="button" class="btn btn-ghost" id="btn-wiz-skip-3">Skip for now</button>
+            <button type="button" class="btn btn-primary" id="btn-wiz-next-3">Continue →</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Step 4: Generate Personal Playbook -->
+      <section class="wizard-pane hidden" id="wiz-step-4">
+        <h2>Generate your Personal Cycling Playbook</h2>
+        <p class="muted">
+          Your coach will analyse your historical ride archive looking for <strong>correlations between the training
+          you did and subsequent improvements in performance</strong> (eFTP, peak powers, aerobic efficiency) —
+          creating a personalized reference on what training actually works best for <em>you</em>.
+        </p>
+
+        <div class="card-panel">
+          <div class="action-row">
+            <button type="button" class="btn btn-primary" id="btn-wiz-gen-playbook">✨ Analyse Archive &amp; Build Playbook</button>
+            <span class="muted" id="wiz-playbook-rides-hint"></span>
+          </div>
+          <div id="wiz-playbook-spinner" class="spinner-row hidden">
+            <span class="spinner" aria-hidden="true"></span>
+            <span id="wiz-playbook-spinner-text">Running historical correlation analysis &amp; synthesizing your Playbook...</span>
+          </div>
+          <div class="status-msg" id="wiz-playbook-status"></div>
+          <div id="wiz-playbook-preview" class="playbook-preview markdown-body hidden"></div>
+        </div>
+
+        <div class="wizard-footer">
+          <button type="button" class="btn btn-ghost" id="btn-wiz-back-4">← Back</button>
+          <button type="button" class="btn btn-primary" id="btn-wiz-finish">Launch Cycling Coach →</button>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- =================================================================== -->
+  <!-- MAIN DESKTOP APPLICATION                                            -->
+  <!-- =================================================================== -->
+  <div id="app-screen" class="app-shell hidden">
+    <!-- Left Sidebar -->
+    <aside class="sidebar" aria-label="Main navigation">
+      <div class="sidebar-top">
+        <div class="brand-compact">
+          <span class="brand-icon small" aria-hidden="true">⚡</span>
+          <div>
+            <div class="brand-title">Cycling Coach</div>
+            <div class="brand-sub" id="sidebar-athlete-name">Personal AI Coach</div>
+          </div>
+        </div>
+
+        <!-- Mini Readiness Widget -->
+        <div class="readiness-mini" id="sidebar-readiness">
+          <div class="rm-row">
+            <div>
+              <div class="rm-label">Rolling eFTP</div>
+              <div class="rm-big" id="rm-eftp">-- W</div>
+              <div class="rm-sub" id="rm-wkg">-- W/kg</div>
+            </div>
+            <div class="rm-tsb-wrap">
+              <div class="rm-label">Form (TSB)</div>
+              <div class="rm-tsb" id="rm-tsb">--</div>
+              <div class="rm-status" id="rm-status">Loading</div>
+            </div>
+          </div>
+          <div class="rm-metrics">
+            <span>CTL <strong id="rm-ctl">--</strong></span>
+            <span>ATL <strong id="rm-atl">--</strong></span>
+            <span>Max HR <strong id="rm-maxhr">--</strong></span>
+          </div>
+        </div>
+
+        <!-- Primary Navigation -->
+        <nav class="nav-list">
+          <button type="button" class="nav-item active" data-view="chat">
+            <span class="nav-ico" aria-hidden="true">💬</span>
+            <span>Coach Chat</span>
+          </button>
+          <button type="button" class="nav-item" data-view="playbook">
+            <span class="nav-ico" aria-hidden="true">📖</span>
+            <span>My Playbook</span>
+            <span class="nav-dot hidden" id="nav-playbook-dot" title="Generate your playbook"></span>
+          </button>
+          <button type="button" class="nav-item" data-view="plan">
+            <span class="nav-ico" aria-hidden="true">📅</span>
+            <span>Training Plan</span>
+          </button>
+          <button type="button" class="nav-item" data-view="workouts">
+            <span class="nav-ico" aria-hidden="true">⚡</span>
+            <span>Zwift Workouts</span>
+            <span class="nav-pill hidden" id="nav-workout-count">0</span>
+          </button>
+          <button type="button" class="nav-item" data-view="rides">
+            <span class="nav-ico" aria-hidden="true">🚴</span>
+            <span>Recent Rides</span>
+          </button>
+          <button type="button" class="nav-item" data-view="settings">
+            <span class="nav-ico" aria-hidden="true">⚙️</span>
+            <span>Settings</span>
+          </button>
+        </nav>
+      </div>
+
+      <!-- Chat Threads Section -->
+      <div class="sidebar-chats">
+        <div class="sidebar-chats-head">
+          <span>Conversations</span>
+          <button type="button" class="btn btn-xs btn-primary" id="btn-new-chat">+ New</button>
+        </div>
+        <div class="chat-list" id="chat-session-list"></div>
+      </div>
+    </aside>
+
+    <!-- Main Content Column -->
+    <div class="main-col">
+      <!-- Top Bar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="topbar-title">Coach Chat</h1>
+          <span class="topbar-model-pill" id="topbar-model">Gemini 4 Neon</span>
+        </div>
+        <div class="topbar-right">
+          <button type="button" class="sync-pill" id="btn-sync-now" title="Click to sync latest rides from Intervals.icu">
+            <span class="sync-dot" id="sync-dot"></span>
+            <span id="sync-label">Intervals.icu ready</span>
+          </button>
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-theme-toggle" title="Toggle Light/Dark theme">☀️/🌙</button>
+        </div>
+      </header>
+
+      <!-- VIEW 1: COACH CHAT -->
+      <main class="view-pane active" id="view-chat">
+        <div class="chat-messages" id="chat-messages" aria-live="polite">
+          <!-- Welcome empty state rendered dynamically when thread is empty -->
+        </div>
+        <form class="chat-composer" id="chat-form">
+          <textarea
+            id="chat-input"
+            rows="1"
+            placeholder="Ask your cycling coach anything — e.g. 'What should I ride today?' or 'Create a fun 50-min Zwift sweet-spot workout'..."
+            aria-label="Message your cycling coach"
+          ></textarea>
+          <button type="submit" class="btn btn-primary send-btn" id="btn-send-chat">Send</button>
+        </form>
+      </main>
+
+      <!-- VIEW 2: MY PLAYBOOK -->
+      <main class="view-pane" id="view-playbook">
+        <div class="page-scroll">
+          <div class="page-header-row">
+            <div>
+              <h2>Personal Cycling Playbook</h2>
+              <p class="muted" id="playbook-meta">Empirical correlation analysis of what training actually makes you faster.</p>
+            </div>
+            <div class="btn-group">
+              <button type="button" class="btn btn-secondary" id="btn-playbook-edit">Edit</button>
+              <button type="button" class="btn btn-primary" id="btn-playbook-regen">✨ Regenerate From Archive</button>
+            </div>
+          </div>
+
+          <div id="playbook-stats-strip" class="stats-strip hidden"></div>
+
+          <div id="playbook-gen-banner" class="spinner-row card-panel hidden">
+            <span class="spinner" aria-hidden="true"></span>
+            <span id="playbook-gen-text">Analysing your archive correlations and generating Playbook...</span>
+          </div>
+
+          <div id="playbook-empty" class="empty-card hidden">
+            <h3>No Personal Playbook yet</h3>
+            <p class="muted">
+              Once you've imported your Zwift archive (or synced rides from Intervals.icu), click
+              <strong>Regenerate From Archive</strong> to run a statistical correlation analysis of your history
+              and build your personalized Playbook.
+            </p>
+            <button type="button" class="btn btn-primary" id="btn-playbook-empty-gen">✨ Generate My Playbook Now</button>
+          </div>
+
+          <article id="playbook-reader" class="playbook-article markdown-body hidden"></article>
+
+          <div id="playbook-editor-wrap" class="hidden">
+            <textarea id="playbook-editor" class="code-editor" rows="24"></textarea>
+            <div class="action-row">
+              <button type="button" class="btn btn-primary" id="btn-playbook-save">Save Changes</button>
+              <button type="button" class="btn btn-ghost" id="btn-playbook-cancel">Cancel</button>
+            </div>
+          </div>
+        </div>
+      </main>
+
+      <!-- VIEW 3: TRAINING PLAN & ATHLETE NOTES -->
+      <main class="view-pane" id="view-plan">
+        <div class="page-scroll">
+          <div class="page-header-row">
+            <div>
+              <h2>Active Training Plan &amp; Notes</h2>
+              <p class="muted">Ask your coach in Chat to build or adjust your training plan anytime.</p>
+            </div>
+            <button type="button" class="btn btn-primary" id="btn-ask-plan">💬 Ask Coach to Build a Plan</button>
+          </div>
+
+          <div id="plan-container" class="card-panel"></div>
+
+          <div class="section-spacer">
+            <h3>Saved Athlete Notes &amp; Constraints</h3>
+            <p class="muted">Schedule constraints, injuries, and preferences remembered across chats.</p>
+            <div id="notes-container" class="notes-list"></div>
+          </div>
+        </div>
+      </main>
+
+      <!-- VIEW 4: ZWIFT WORKOUTS -->
+      <main class="view-pane" id="view-workouts">
+        <div class="page-scroll">
+          <div class="page-header-row">
+            <div>
+              <h2>Zwift Custom Workouts (.zwo)</h2>
+              <p class="muted" id="workouts-dest-info">Workouts created by your coach appear here and sync automatically into Zwift.</p>
+            </div>
+            <div class="btn-group">
+              <button type="button" class="btn btn-secondary" id="btn-open-zwift-folder">Open Zwift Folder</button>
+              <button type="button" class="btn btn-secondary" id="btn-sync-all-zwift">Sync All to Zwift</button>
+              <button type="button" class="btn btn-primary" id="btn-ask-workout">⚡ Design New Workout</button>
+            </div>
+          </div>
+          <div class="status-msg" id="workouts-status"></div>
+          <div id="workouts-grid" class="workouts-grid"></div>
+        </div>
+      </main>
+
+      <!-- VIEW 5: RECENT RIDES -->
+      <main class="view-pane" id="view-rides">
+        <div class="page-scroll">
+          <div class="page-header-row">
+            <div>
+              <h2>Recent Rides &amp; Fitness Load</h2>
+              <p class="muted" id="rides-summary-meta">Local SQLite training database.</p>
+            </div>
+            <div class="btn-group">
+              <button type="button" class="btn btn-secondary" id="btn-rides-sync">Sync Intervals.icu</button>
+            </div>
+          </div>
+          <div id="rides-stats-strip" class="stats-strip"></div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Date</th>
+                  <th>Ride</th>
+                  <th>Duration</th>
+                  <th>Distance</th>
+                  <th>NP / Avg W</th>
+                  <th>IF</th>
+                  <th>TSS</th>
+                  <th>Avg HR</th>
+                  <th>Decoupling</th>
+                  <th>eFTP</th>
+                </tr>
+              </thead>
+              <tbody id="rides-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </main>
+
+      <!-- VIEW 6: SETTINGS -->
+      <main class="view-pane" id="view-settings">
+        <div class="page-scroll narrow">
+          <div class="page-header-row">
+            <div>
+              <h2>Settings &amp; Data</h2>
+              <p class="muted" id="settings-data-dir">All data is stored locally on your PC.</p>
+            </div>
+            <div class="btn-group">
+              <button type="button" class="btn btn-secondary" id="btn-open-data-folder">Open Data Folder</button>
+              <button type="button" class="btn btn-ghost" id="btn-rerun-wizard">Run Setup Wizard</button>
+            </div>
+          </div>
+
+          <form id="settings-form" class="card-panel">
+            <h3>Athlete Profile</h3>
+            <div class="form-grid">
+              <label class="field">
+                <span>Name</span>
+                <input type="text" id="set-name" />
+              </label>
+              <label class="field">
+                <span>Weight (kg)</span>
+                <input type="number" id="set-weight" min="35" max="200" step="0.5" />
+              </label>
+              <label class="field">
+                <span>Fallback Max HR (bpm)</span>
+                <input type="number" id="set-max-hr" min="130" max="225" />
+              </label>
+              <label class="field">
+                <span>Fallback FTP (W)</span>
+                <input type="number" id="set-ftp" min="60" max="550" />
+              </label>
+            </div>
+
+            <h3 class="section-top">AI &amp; Sync Connections</h3>
+            <div class="form-grid">
+              <label class="field">
+                <span>Gemini API Key</span>
+                <input type="password" id="set-gemini-key" placeholder="Leave blank to keep saved key" autocomplete="off" />
+                <small class="hint" id="set-gemini-masked"></small>
+              </label>
+              <label class="field">
+                <span>Coach Gemini Model</span>
+                <select id="set-model"></select>
+              </label>
+              <label class="field">
+                <span>Intervals.icu API Key</span>
+                <input type="password" id="set-intervals-key" placeholder="Leave blank to keep saved key" autocomplete="off" />
+                <small class="hint" id="set-intervals-masked"></small>
+              </label>
+              <label class="field checkbox-field">
+                <input type="checkbox" id="set-auto-sync" />
+                <span>Automatically sync Intervals.icu on startup</span>
+              </label>
+            </div>
+
+            <h3 class="section-top">Zwift Integration</h3>
+            <div class="form-grid">
+              <label class="field">
+                <span>Zwift User ID</span>
+                <input type="text" id="set-zwift-id" placeholder="e.g. 140254" />
+              </label>
+              <label class="field">
+                <span>Zwift Workouts Folder</span>
+                <div class="input-with-btn">
+                  <input type="text" id="set-zwift-dir" placeholder="Auto-detected from Zwift ID" />
+                  <button type="button" class="btn btn-secondary" id="btn-set-browse-zwift">Browse...</button>
+                </div>
+              </label>
+            </div>
+
+            <div class="action-row">
+              <button type="submit" class="btn btn-primary">Save Settings</button>
+              <span class="status-msg" id="settings-save-status"></span>
+            </div>
+          </form>
+
+          <div class="card-panel section-spacer">
+            <h3>Import Additional Zwift Archive</h3>
+            <p class="muted">Import rides from an unzipped Zwift export folder (duplicates are automatically skipped).</p>
+            <div class="input-with-btn">
+              <input type="text" id="set-archive-path" placeholder="Select unzipped Zwift archive folder..." />
+              <button type="button" class="btn btn-secondary" id="btn-set-browse-archive">Browse...</button>
+              <button type="button" class="btn btn-primary" id="btn-set-import">Import</button>
+            </div>
+            <div id="set-import-progress" class="progress-wrap hidden">
+              <div class="progress-track">
+                <div class="progress-fill" id="set-import-bar" style="width: 0%"></div>
+              </div>
+              <p class="progress-text" id="set-import-text"></p>
+            </div>
+            <div class="status-msg" id="set-import-status"></div>
+          </div>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

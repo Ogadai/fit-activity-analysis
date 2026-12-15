@@ -1,0 +1,164 @@
+"""Entrypoint for the standalone Windows Cycling Coach Desktop App.
+
+Starts the local Starlette server on ``127.0.0.1:<free_port>`` and opens it inside a
+native Windows desktop window via ``pywebview`` (Edge WebView2) — no Python install,
+Docker, or browser setup required when packaged with PyInstaller.
+
+Pass ``--browser`` to open in the default web browser instead of a native window
+(helpful during local development).
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import socket
+import sys
+import threading
+import time
+import urllib.request
+import webbrowser
+from pathlib import Path
+
+# Ensure repository root is importable before loading desktop/src modules
+_BUNDLE_ROOT = (
+    Path(sys._MEIPASS)
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS")
+    else Path(__file__).resolve().parent.parent
+)
+if str(_BUNDLE_ROOT) not in sys.path:
+    sys.path.insert(0, str(_BUNDLE_ROOT))
+
+# Apply persisted user settings BEFORE importing src.config / src.db
+from desktop import settings as desktop_settings  # noqa: E402
+
+desktop_settings.apply_settings_to_runtime()
+
+import uvicorn  # noqa: E402
+from desktop import web_app  # noqa: E402
+
+logger = logging.getLogger("cycling_coach.desktop")
+
+
+def _find_free_port(preferred: int = 8765) -> int:
+    """Bind to a free localhost port (preferring 8765 for clean URLs, else OS-assigned)."""
+    for port in (preferred, 0):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind(("127.0.0.1", port))
+                return int(sock.getsockname()[1])
+            except OSError:
+                continue
+    raise RuntimeError("Could not allocate a free localhost port.")
+
+
+def _wait_for_server(url: str, timeout_sec: float = 15.0) -> bool:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(f"{url}/api/settings", timeout=1.0) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception:
+            time.sleep(0.15)
+    return False
+
+
+def _configure_logging() -> None:
+    log_dir = desktop_settings.get_data_dir() / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / "cycling_coach.log"
+    handlers: list[logging.Handler] = [logging.FileHandler(log_file, encoding="utf-8")]
+    if sys.stdout is not None:
+        handlers.append(logging.StreamHandler(sys.stdout))
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=handlers,
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="AI Cycling Coach Desktop App")
+    parser.add_argument("--browser", action="store_true", help="Open in default web browser instead of native window")
+    parser.add_argument("--port", type=int, default=8765, help="Preferred localhost port")
+    parser.add_argument("--no-open", action="store_true", help="Run local server without opening window/browser")
+    args = parser.parse_args()
+
+    _configure_logging()
+    port = _find_free_port(preferred=args.port)
+    url = f"http://127.0.0.1:{port}"
+    logger.info("Starting AI Cycling Coach desktop server at %s (data dir: %s)", url, desktop_settings.get_data_dir())
+
+    app = web_app.create_desktop_app()
+    uv_config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=port,
+        log_level="warning",
+        access_log=False,
+    )
+    server = uvicorn.Server(uv_config)
+    server_thread = threading.Thread(target=server.run, daemon=True, name="coach-uvicorn")
+    server_thread.start()
+
+    if not _wait_for_server(url):
+        logger.error("Local server did not start within 15 seconds.")
+        sys.exit(1)
+
+    if args.no_open:
+        try:
+            server_thread.join()
+        except KeyboardInterrupt:
+            server.should_exit = True
+        return
+
+    use_native = not args.browser
+    if use_native:
+        try:
+            import webview
+
+            window_ref: dict[str, object] = {}
+
+            def _native_pick_folder(title: str = "Select Folder") -> str:
+                win = window_ref.get("win")
+                if win is None:
+                    return ""
+                dialog_type = getattr(webview, "FileDialog", None)
+                folder_mode = (
+                    dialog_type.FOLDER if dialog_type is not None else getattr(webview, "FOLDER_DIALOG", 20)
+                )
+                result = win.create_file_dialog(folder_mode)  # type: ignore[attr-defined]
+                if result and len(result) > 0:
+                    return str(result[0])
+                return ""
+
+            web_app.set_native_folder_picker(_native_pick_folder)
+
+            win = webview.create_window(
+                title="AI Cycling Coach",
+                url=url,
+                width=1280,
+                height=840,
+                min_size=(960, 640),
+                background_color="#0f172a",
+            )
+            window_ref["win"] = win
+            webview.start(gui="edgechromium" if sys.platform == "win32" else None)
+            server.should_exit = True
+            return
+        except Exception as exc:
+            logger.warning("Could not open native desktop window (%s); falling back to browser.", exc)
+
+    # Browser fallback
+    webbrowser.open(url)
+    try:
+        while server_thread.is_alive():
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        server.should_exit = True
+
+
+if __name__ == "__main__":
+    main()

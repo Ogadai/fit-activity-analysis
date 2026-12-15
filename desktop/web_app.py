@@ -1,0 +1,690 @@
+"""Localhost Starlette web API & static UI server for the Cycling Coach Desktop App."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import subprocess
+import sys
+import threading
+import webbrowser
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
+
+from desktop import (
+    archive_importer,
+    chat_db,
+    coach_tools,
+    gemini_coach,
+    playbook_generator,
+    zwift_detect,
+)
+from desktop import settings as desktop_settings
+from src import config as app_config
+from src import db as app_db
+from src import zwift_workout
+
+logger = logging.getLogger(__name__)
+
+# Optional native pywebview folder picker callback registered by desktop/main.py
+_NATIVE_FOLDER_PICKER: Any | None = None
+
+
+def set_native_folder_picker(picker_fn: Any) -> None:
+    """Register a native folder picker (e.g. pywebview window dialog)."""
+    global _NATIVE_FOLDER_PICKER
+    _NATIVE_FOLDER_PICKER = picker_fn
+
+
+# ---------------------------------------------------------------------------
+# Background Job State (Import, Intervals Sync, Playbook Generation)
+# ---------------------------------------------------------------------------
+_job_lock = threading.Lock()
+_import_state: dict[str, Any] = {
+    "running": False,
+    "current": 0,
+    "total": 0,
+    "stage": "idle",
+    "message": "",
+    "result": None,
+    "error": None,
+}
+_sync_state: dict[str, Any] = {
+    "running": False,
+    "status": "idle",
+    "message": "",
+    "last_synced_at": None,
+    "result": None,
+    "error": None,
+}
+_playbook_state: dict[str, Any] = {
+    "running": False,
+    "stage": "idle",
+    "message": "",
+    "result": None,
+    "error": None,
+}
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _trigger_intervals_sync_background(limit: int = 30, after_days: int | None = None) -> dict[str, Any]:
+    """Start a background Intervals.icu sync if one isn't already running."""
+    cfg = desktop_settings.apply_settings_to_runtime()
+    if not str(cfg.get("intervals_api_key") or "").strip():
+        with _job_lock:
+            _sync_state.update(
+                {
+                    "running": False,
+                    "status": "unconfigured",
+                    "message": "Intervals.icu not connected",
+                    "error": None,
+                }
+            )
+            return dict(_sync_state)
+
+    with _job_lock:
+        if _sync_state["running"]:
+            return dict(_sync_state)
+        _sync_state.update(
+            {
+                "running": True,
+                "status": "syncing",
+                "message": "Syncing recent rides from Intervals.icu...",
+                "error": None,
+            }
+        )
+
+    def _worker() -> None:
+        try:
+            res = coach_tools.sync_intervals_now(limit=limit, after_days=after_days)
+            fetched = int(res.get("fetched") or 0)
+            msg = (
+                f"Synced {fetched} new ride{'s' if fetched != 1 else ''}"
+                if fetched > 0
+                else "Up to date with Intervals.icu"
+            )
+            if res.get("skipped_strava_stubs"):
+                msg += f" ({res['skipped_strava_stubs']} Strava-only stub skipped)"
+            with _job_lock:
+                _sync_state.update(
+                    {
+                        "running": False,
+                        "status": "ok",
+                        "message": msg,
+                        "last_synced_at": _utc_now(),
+                        "result": res,
+                        "error": None,
+                    }
+                )
+        except Exception as exc:
+            logger.exception("Intervals.icu sync failed")
+            with _job_lock:
+                _sync_state.update(
+                    {
+                        "running": False,
+                        "status": "error",
+                        "message": f"Sync error: {exc}",
+                        "error": str(exc),
+                    }
+                )
+
+    threading.Thread(target=_worker, daemon=True, name="intervals-sync").start()
+    with _job_lock:
+        return dict(_sync_state)
+
+
+@asynccontextmanager
+async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
+    """Initialize local DB tables and trigger automatic Intervals.icu startup sync."""
+    cfg = desktop_settings.apply_settings_to_runtime()
+    app_db.init_db()
+    chat_db.init_chat_tables()
+    if app_config.CSV_PATH.is_file():
+        try:
+            app_db.seed_from_csv()
+        except Exception:
+            logger.exception("Initial CSV seed check failed")
+
+    if (
+        cfg.get("setup_complete")
+        and cfg.get("auto_sync_on_startup", True)
+        and str(cfg.get("intervals_api_key") or "").strip()
+    ):
+        _trigger_intervals_sync_background(limit=30)
+    yield
+
+
+# ---------------------------------------------------------------------------
+# API Endpoints
+# ---------------------------------------------------------------------------
+async def _api_bootstrap(_request: Request) -> JSONResponse:
+    cfg = desktop_settings.apply_settings_to_runtime()
+    readiness = coach_tools.get_current_readiness()
+    zwift_env = zwift_detect.detect_zwift_environment()
+    plan = app_db.get_active_training_plan()
+    workouts = coach_tools.list_zwift_workouts(include_preview=False)
+    sessions = chat_db.list_sessions(limit=40)
+    playbook_exists = app_config.PLAYBOOK_PATH.is_file() and bool(
+        app_config.PLAYBOOK_PATH.read_text(encoding="utf-8", errors="ignore").strip()
+    )
+    with _job_lock:
+        sync_snapshot = dict(_sync_state)
+        import_snapshot = dict(_import_state)
+        playbook_snapshot = dict(_playbook_state)
+
+    return JSONResponse(
+        {
+            "settings": desktop_settings.public_settings(cfg),
+            "zwift_env": zwift_env,
+            "readiness": readiness,
+            "has_playbook": playbook_exists,
+            "has_active_plan": plan is not None,
+            "active_plan_title": plan["title"] if plan else None,
+            "workout_count": workouts.get("count", 0),
+            "sessions": sessions,
+            "sync_status": sync_snapshot,
+            "import_status": import_snapshot,
+            "playbook_status": playbook_snapshot,
+        }
+    )
+
+
+async def _api_get_settings(_request: Request) -> JSONResponse:
+    return JSONResponse(desktop_settings.public_settings())
+
+
+async def _api_save_settings(request: Request) -> JSONResponse:
+    body = await request.json()
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+
+    # Preserve existing keys if frontend sent empty masked placeholder
+    updates = dict(body)
+    if updates.get("gemini_api_key") == "__KEEP__":
+        updates.pop("gemini_api_key", None)
+    if updates.get("intervals_api_key") == "__KEEP__":
+        updates.pop("intervals_api_key", None)
+
+    saved = desktop_settings.save_settings(updates)
+    return JSONResponse({"saved": True, "settings": desktop_settings.public_settings(saved)})
+
+
+async def _api_test_gemini(request: Request) -> JSONResponse:
+    body = await request.json()
+    key = str(body.get("api_key") or "").strip()
+    if not key or key == "__KEEP__":
+        key = str(desktop_settings.load_settings().get("gemini_api_key") or "")
+    model = str(body.get("model") or desktop_settings.DEFAULT_MODEL_ID).strip()
+    result = await asyncio.to_thread(gemini_coach.test_gemini_api_key, key, model)
+    return JSONResponse(result)
+
+
+async def _api_test_intervals(request: Request) -> JSONResponse:
+    body = await request.json()
+    key = str(body.get("api_key") or "").strip()
+    if not key or key == "__KEEP__":
+        key = str(desktop_settings.load_settings().get("intervals_api_key") or "")
+    aid = str(body.get("athlete_id") or "0").strip() or "0"
+    result = await asyncio.to_thread(gemini_coach.test_intervals_api_key, key, aid)
+    return JSONResponse(result)
+
+
+async def _api_zwift_detect(_request: Request) -> JSONResponse:
+    return JSONResponse(await asyncio.to_thread(zwift_detect.detect_zwift_environment))
+
+
+async def _api_pick_folder(request: Request) -> JSONResponse:
+    """Open a native Windows folder selection dialog and return the chosen path."""
+    title = "Select Folder"
+    try:
+        body = await request.json()
+        if isinstance(body, dict) and body.get("title"):
+            title = str(body["title"])
+    except Exception:
+        pass
+
+    if _NATIVE_FOLDER_PICKER is not None:
+        try:
+            chosen = await asyncio.to_thread(_NATIVE_FOLDER_PICKER, title)
+            return JSONResponse({"path": chosen or "", "cancelled": not bool(chosen)})
+        except Exception as exc:
+            logger.warning("Native pywebview folder picker failed (%s); falling back to tkinter.", exc)
+
+    def _tk_pick() -> str:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        selected = filedialog.askdirectory(title=title)
+        root.destroy()
+        return selected or ""
+
+    try:
+        chosen = await asyncio.to_thread(_tk_pick)
+        return JSONResponse({"path": chosen, "cancelled": not bool(chosen)})
+    except Exception as exc:
+        return JSONResponse({"path": "", "cancelled": True, "error": str(exc)})
+
+
+async def _api_open_folder(request: Request) -> JSONResponse:
+    """Open a local folder in Windows Explorer (restricted to data dir or Zwift workouts dir)."""
+    body = await request.json()
+    target_kind = str(body.get("target") or "data")
+    cfg = desktop_settings.load_settings()
+
+    if target_kind == "zwift":
+        dest = zwift_detect.resolve_zwift_workouts_destination(
+            zwift_id=str(cfg.get("zwift_id") or ""),
+            custom_dir=str(cfg.get("zwift_workouts_dir") or ""),
+        )
+        folder = dest if dest is not None else zwift_workout.get_rider_workouts_dir(None)
+    elif target_kind == "staged_workouts":
+        folder = zwift_workout.get_rider_workouts_dir(None)
+    else:
+        folder = desktop_settings.get_data_dir()
+
+    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        if os.name == "nt":
+            os.startfile(str(folder))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(folder)])
+        else:
+            subprocess.Popen(["xdg-open", str(folder)])
+        return JSONResponse({"opened": True, "path": str(folder)})
+    except Exception as exc:
+        return JSONResponse({"opened": False, "path": str(folder), "error": str(exc)})
+
+
+async def _api_open_external_url(request: Request) -> JSONResponse:
+    """Open trusted documentation/API-key links in the user's default browser."""
+    body = await request.json()
+    url = str(body.get("url") or "").strip()
+    if not url.startswith(("https://aistudio.google.com", "https://intervals.icu", "https://www.zwift.com")):
+        return JSONResponse({"error": "Unsupported external URL"}, status_code=400)
+    webbrowser.open(url)
+    return JSONResponse({"opened": True})
+
+
+# --- Archive Importer ---
+async def _api_import_start(request: Request) -> JSONResponse:
+    body = await request.json()
+    folder_path = str(body.get("path") or "").strip()
+    if not folder_path:
+        return JSONResponse({"error": "Please select your unzipped Zwift archive folder first."}, status_code=400)
+
+    target = Path(folder_path).expanduser()
+    if not target.exists():
+        return JSONResponse({"error": f"Folder not found: {target}"}, status_code=400)
+
+    with _job_lock:
+        if _import_state["running"]:
+            return JSONResponse(dict(_import_state))
+        _import_state.update(
+            {
+                "running": True,
+                "current": 0,
+                "total": 1,
+                "stage": "starting",
+                "message": "Starting archive scan...",
+                "result": None,
+                "error": None,
+            }
+        )
+
+    def _on_progress(cur: int, tot: int, stage: str, msg: str) -> None:
+        with _job_lock:
+            _import_state.update(
+                {
+                    "current": cur,
+                    "total": max(1, tot),
+                    "stage": stage,
+                    "message": msg,
+                }
+            )
+
+    def _worker() -> None:
+        try:
+            res = archive_importer.import_archive(target, progress_callback=_on_progress)
+            with _job_lock:
+                _import_state.update(
+                    {
+                        "running": False,
+                        "stage": "done",
+                        "message": res.get("message", "Import complete."),
+                        "result": res,
+                        "error": None,
+                    }
+                )
+        except Exception as exc:
+            logger.exception("Archive import failed")
+            with _job_lock:
+                _import_state.update(
+                    {
+                        "running": False,
+                        "stage": "error",
+                        "message": f"Import failed: {exc}",
+                        "result": None,
+                        "error": str(exc),
+                    }
+                )
+
+    threading.Thread(target=_worker, daemon=True, name="archive-import").start()
+    with _job_lock:
+        return JSONResponse(dict(_import_state))
+
+
+async def _api_import_status(_request: Request) -> JSONResponse:
+    with _job_lock:
+        return JSONResponse(dict(_import_state))
+
+
+# --- Intervals.icu Sync ---
+async def _api_sync_start(request: Request) -> JSONResponse:
+    limit = 30
+    after_days = None
+    try:
+        body = await request.json()
+        if isinstance(body, dict):
+            limit = int(body.get("limit") or 30)
+            if body.get("after_days") is not None:
+                after_days = int(body["after_days"])
+    except Exception:
+        pass
+    state = _trigger_intervals_sync_background(limit=limit, after_days=after_days)
+    return JSONResponse(state)
+
+
+async def _api_sync_status(_request: Request) -> JSONResponse:
+    with _job_lock:
+        return JSONResponse(dict(_sync_state))
+
+
+# --- Readiness & Recent Rides ---
+async def _api_readiness(request: Request) -> JSONResponse:
+    days = int(request.query_params.get("days", "30"))
+    readiness = await asyncio.to_thread(coach_tools.get_current_readiness)
+    recent = await asyncio.to_thread(coach_tools.get_recent_activities, days, False)
+    return JSONResponse({"readiness": readiness, "recent": recent})
+
+
+# --- Personal Playbook ---
+async def _api_get_playbook(_request: Request) -> JSONResponse:
+    path = app_config.PLAYBOOK_PATH
+    exists = path.is_file()
+    content = path.read_text(encoding="utf-8") if exists else ""
+    updated_at = (
+        datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        if exists
+        else None
+    )
+    cfg = desktop_settings.load_settings()
+    analytics = await asyncio.to_thread(
+        playbook_generator.compute_archive_analytics,
+        str(cfg.get("athlete_name") or "Athlete"),
+        float(cfg.get("weight_kg") or 75.0),
+    )
+    with _job_lock:
+        gen_state = dict(_playbook_state)
+
+    return JSONResponse(
+        {
+            "exists": bool(content.strip()),
+            "markdown": content,
+            "updated_at": updated_at,
+            "path": str(path),
+            "generation_status": gen_state,
+            "analytics_summary": {
+                "has_data": analytics.get("has_data", False),
+                "overview": analytics.get("overview"),
+                "training_blocks_analyzed": analytics.get("training_blocks_analyzed", 0),
+                "gain_vs_plateau_block_comparison": analytics.get("gain_vs_plateau_block_comparison"),
+            },
+        }
+    )
+
+
+async def _api_save_playbook(request: Request) -> JSONResponse:
+    body = await request.json()
+    content = str(body.get("markdown") or "")
+    path = app_config.PLAYBOOK_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return JSONResponse({"saved": True, "path": str(path)})
+
+
+async def _api_generate_playbook(request: Request) -> JSONResponse:
+    model = None
+    try:
+        body = await request.json()
+        if isinstance(body, dict) and body.get("model"):
+            model = str(body["model"]).strip()
+    except Exception:
+        pass
+
+    with _job_lock:
+        if _playbook_state["running"]:
+            return JSONResponse(dict(_playbook_state))
+        _playbook_state.update(
+            {
+                "running": True,
+                "stage": "analyzing",
+                "message": "Analysing your historical archive for training-vs-performance correlations...",
+                "result": None,
+                "error": None,
+            }
+        )
+
+    def _worker() -> None:
+        try:
+            with _job_lock:
+                _playbook_state["message"] = (
+                    "Computing rolling 4-week blocks, lag correlations & breakthrough comparisons, "
+                    "then synthesizing your Personal Playbook with Gemini..."
+                )
+            res = playbook_generator.generate_playbook(model=model)
+            with _job_lock:
+                _playbook_state.update(
+                    {
+                        "running": False,
+                        "stage": "done",
+                        "message": f"Playbook generated from {res['rides_analyzed']} rides!",
+                        "result": res,
+                        "error": None,
+                    }
+                )
+        except Exception as exc:
+            logger.exception("Playbook generation failed")
+            with _job_lock:
+                _playbook_state.update(
+                    {
+                        "running": False,
+                        "stage": "error",
+                        "message": f"Could not generate playbook: {exc}",
+                        "result": None,
+                        "error": str(exc),
+                    }
+                )
+
+    threading.Thread(target=_worker, daemon=True, name="playbook-gen").start()
+    with _job_lock:
+        return JSONResponse(dict(_playbook_state))
+
+
+async def _api_playbook_status(_request: Request) -> JSONResponse:
+    with _job_lock:
+        return JSONResponse(dict(_playbook_state))
+
+
+# --- Training Plan & Athlete Notes ---
+async def _api_get_plan(_request: Request) -> JSONResponse:
+    plan_data = coach_tools.get_training_plan(include_archived=True)
+    notes_data = coach_tools.get_athlete_notes(active_only=True, include_expired=False)
+    return JSONResponse({**plan_data, "notes": notes_data["notes"]})
+
+
+async def _api_delete_note(request: Request) -> JSONResponse:
+    note_id = int(request.path_params["note_id"])
+    res = coach_tools.update_athlete_note(note_id=note_id, is_active=False)
+    return JSONResponse(res)
+
+
+# --- Zwift Workouts ---
+async def _api_list_workouts(_request: Request) -> JSONResponse:
+    data = await asyncio.to_thread(coach_tools.list_zwift_workouts, True)
+    return JSONResponse(data)
+
+
+async def _api_download_workout(request: Request) -> Response:
+    filename = request.path_params.get("filename", "")
+    try:
+        rider_dir = zwift_workout.get_rider_workouts_dir(None)
+        safe_name = zwift_workout.sanitize_workout_filename(filename)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    target = (rider_dir / safe_name).resolve()
+    if rider_dir not in target.parents or not target.is_file():
+        return JSONResponse({"error": "Workout not found"}, status_code=404)
+    return PlainTextResponse(
+        target.read_text(encoding="utf-8"),
+        media_type="application/xml; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+    )
+
+
+async def _api_sync_workouts_zwift(_request: Request) -> JSONResponse:
+    res = await asyncio.to_thread(coach_tools.sync_all_workouts_to_zwift)
+    return JSONResponse(res)
+
+
+# --- Coach Chat ---
+async def _api_list_chats(_request: Request) -> JSONResponse:
+    return JSONResponse({"sessions": chat_db.list_sessions(limit=50)})
+
+
+async def _api_create_chat(request: Request) -> JSONResponse:
+    title = "New Coaching Chat"
+    try:
+        body = await request.json()
+        if isinstance(body, dict) and body.get("title"):
+            title = str(body["title"])
+    except Exception:
+        pass
+    session = chat_db.create_session(title=title)
+    return JSONResponse({"session": session})
+
+
+async def _api_get_chat(request: Request) -> JSONResponse:
+    sid = request.path_params["session_id"]
+    session = chat_db.get_session(sid)
+    if session is None:
+        return JSONResponse({"error": "Chat session not found"}, status_code=404)
+    messages = chat_db.get_messages(sid)
+    return JSONResponse({"session": session, "messages": messages})
+
+
+async def _api_delete_chat(request: Request) -> JSONResponse:
+    sid = request.path_params["session_id"]
+    deleted = chat_db.delete_session(sid)
+    return JSONResponse({"deleted": deleted})
+
+
+async def _api_stream_chat(request: Request) -> Response:
+    sid = request.path_params["session_id"]
+    body = await request.json()
+    message = str(body.get("message") or "").strip()
+    if not message:
+        return JSONResponse({"error": "Message cannot be empty"}, status_code=400)
+
+    queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+
+    def _producer() -> None:
+        try:
+            for event in gemini_coach.stream_coach_turn(sid, message):
+                loop.call_soon_threadsafe(queue.put_nowait, event)
+        except Exception as exc:
+            loop.call_soon_threadsafe(queue.put_nowait, {"type": "error", "error": str(exc)})
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, None)
+
+    threading.Thread(target=_producer, daemon=True, name=f"chat-{sid}").start()
+
+    async def _sse_gen() -> AsyncIterator[bytes]:
+        while True:
+            item = await queue.get()
+            if item is None:
+                break
+            yield f"data: {json.dumps(item, default=str)}\n\n".encode("utf-8")
+
+    return StreamingResponse(
+        _sse_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+async def _index(_request: Request) -> Response:
+    index_file = desktop_settings.get_static_dir() / "index.html"
+    return FileResponse(index_file, media_type="text/html; charset=utf-8")
+
+
+def create_desktop_app() -> Starlette:
+    """Construct the Starlette ASGI app serving the desktop UI and local REST/SSE APIs."""
+    static_dir = desktop_settings.get_static_dir()
+    routes = [
+        Route("/", _index, methods=["GET"]),
+        Route("/api/bootstrap", _api_bootstrap, methods=["GET"]),
+        Route("/api/settings", _api_get_settings, methods=["GET"]),
+        Route("/api/settings", _api_save_settings, methods=["POST"]),
+        Route("/api/test/gemini", _api_test_gemini, methods=["POST"]),
+        Route("/api/test/intervals", _api_test_intervals, methods=["POST"]),
+        Route("/api/zwift/detect", _api_zwift_detect, methods=["GET"]),
+        Route("/api/system/pick-folder", _api_pick_folder, methods=["POST"]),
+        Route("/api/system/open-folder", _api_open_folder, methods=["POST"]),
+        Route("/api/system/open-url", _api_open_external_url, methods=["POST"]),
+        Route("/api/import/start", _api_import_start, methods=["POST"]),
+        Route("/api/import/status", _api_import_status, methods=["GET"]),
+        Route("/api/sync/start", _api_sync_start, methods=["POST"]),
+        Route("/api/sync/status", _api_sync_status, methods=["GET"]),
+        Route("/api/readiness", _api_readiness, methods=["GET"]),
+        Route("/api/playbook", _api_get_playbook, methods=["GET"]),
+        Route("/api/playbook", _api_save_playbook, methods=["PUT"]),
+        Route("/api/playbook/generate", _api_generate_playbook, methods=["POST"]),
+        Route("/api/playbook/status", _api_playbook_status, methods=["GET"]),
+        Route("/api/plan", _api_get_plan, methods=["GET"]),
+        Route("/api/notes/{note_id:int}", _api_delete_note, methods=["DELETE"]),
+        Route("/api/workouts", _api_list_workouts, methods=["GET"]),
+        Route("/api/workouts/sync-zwift", _api_sync_workouts_zwift, methods=["POST"]),
+        Route("/api/workouts/{filename}", _api_download_workout, methods=["GET"]),
+        Route("/api/chats", _api_list_chats, methods=["GET"]),
+        Route("/api/chats", _api_create_chat, methods=["POST"]),
+        Route("/api/chats/{session_id}", _api_get_chat, methods=["GET"]),
+        Route("/api/chats/{session_id}", _api_delete_chat, methods=["DELETE"]),
+        Route("/api/chats/{session_id}/stream", _api_stream_chat, methods=["POST"]),
+        Mount("/static", app=StaticFiles(directory=str(static_dir)), name="static"),
+    ]
+    return Starlette(routes=routes, lifespan=_lifespan)

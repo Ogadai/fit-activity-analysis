@@ -3,3 +3,8 @@ server/*
 .env
 __pycache__/
 *.py[cod]
+desktop/.venv/
+desktop/build/
+desktop/dist/
+desktop/output/
+desktop/test_data/

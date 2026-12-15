@@ -15,6 +15,8 @@
       - chris -> 6189916
 
     Compares SHA-256 hashes so only new or modified .zwo files are downloaded/copied.
+    Skips syncing and removes local cycling-coach custom workouts older than MaxAgeDays
+    (default 7 days), while leaving manually created / non-coach workouts untouched.
     Retries automatically for a short window in case the PC just woke from sleep and
     networking is still reconnecting.
 #>
@@ -41,7 +43,10 @@ param(
 
     # Retry settings to handle network reconnect delay right after waking from sleep
     [int]$MaxRetries = 4,
-    [int]$RetryDelaySeconds = 10
+    [int]$RetryDelaySeconds = 10,
+
+    # Remove cycling-coach custom workouts older than this many days (0 = disable cleanup)
+    [int]$MaxAgeDays = 7
 )
 
 $ErrorActionPreference = "Stop"
@@ -66,6 +71,50 @@ function Get-FileSha256 {
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
+function Test-IsCyclingCoachWorkout {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+
+    $coachPattern = '(?i)\b(ai\s+(cycling\s+)?coach|cycling[\s_-]+coach)\b'
+    try {
+        $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop
+        if ([string]::IsNullOrWhiteSpace($raw)) { return $false }
+        [xml]$doc = $raw
+        $wf = $doc.workout_file
+        if ($null -eq $wf) { return $false }
+
+        $author = if ($wf.author -is [string]) { $wf.author } elseif ($null -ne $wf.author) { [string]$wf.author.InnerText } else { "" }
+        if ($author -match $coachPattern) { return $true }
+
+        $category = if ($wf.category -is [string]) { $wf.category } elseif ($null -ne $wf.category) { [string]$wf.category.InnerText } else { "" }
+        if ($category -match $coachPattern) { return $true }
+
+        if ($null -ne $wf.tags -and $null -ne $wf.tags.tag) {
+            foreach ($tag in @($wf.tags.tag)) {
+                $tagName = [string]$tag.name
+                if ($tagName -match $coachPattern) { return $true }
+            }
+        }
+    } catch {
+        return $false
+    }
+    return $false
+}
+
+function Parse-UtcTimestamp {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $null }
+    $dto = [DateTimeOffset]::MinValue
+    $ok = [DateTimeOffset]::TryParse(
+        $Value,
+        [System.Globalization.CultureInfo]::InvariantCulture,
+        [System.Globalization.DateTimeStyles]::RoundtripKind,
+        [ref]$dto
+    )
+    if ($ok) { return $dto.UtcDateTime }
+    return $null
+}
+
 if ([string]::IsNullOrWhiteSpace($ZwiftWorkoutsRoot)) {
     $localAppZwift = Join-Path $env:LOCALAPPDATA "Zwift\Workouts"
     if (Test-Path -LiteralPath $localAppZwift) {
@@ -82,7 +131,9 @@ if ([string]::IsNullOrWhiteSpace($ServerUrl) -and [string]::IsNullOrWhiteSpace($
 
 $totalCopied = 0
 $totalSkipped = 0
+$totalRemoved = 0
 $totalErrors = 0
+$cutoffUtc = if ($MaxAgeDays -gt 0) { (Get-Date).ToUniversalTime().AddDays(-$MaxAgeDays) } else { $null }
 
 if (-not [string]::IsNullOrWhiteSpace($ServerUrl)) {
     $baseUrl = $ServerUrl.TrimEnd("/")
@@ -122,6 +173,13 @@ if (-not [string]::IsNullOrWhiteSpace($ServerUrl)) {
         foreach ($item in $manifest.workouts) {
             $fileName = [string]$item.filename
             $remoteHash = ([string]$item.sha256).ToLowerInvariant()
+            $remoteModifiedUtc = Parse-UtcTimestamp -Value ([string]$item.modified_at)
+
+            if ($null -ne $cutoffUtc -and $null -ne $remoteModifiedUtc -and $remoteModifiedUtc -lt $cutoffUtc) {
+                $totalSkipped++
+                continue
+            }
+
             $destPath = Join-Path $destDir $fileName
             $localHash = Get-FileSha256 -Path $destPath
 
@@ -135,6 +193,9 @@ if (-not [string]::IsNullOrWhiteSpace($ServerUrl)) {
                 $tmpPath = "$destPath.tmp"
                 Invoke-WebRequest -Uri $fileUrl -Headers $headers -OutFile $tmpPath -TimeoutSec 20 -UseBasicParsing
                 Move-Item -LiteralPath $tmpPath -Destination $destPath -Force
+                if ($null -ne $remoteModifiedUtc) {
+                    (Get-Item -LiteralPath $destPath).LastWriteTimeUtc = $remoteModifiedUtc
+                }
                 Write-Log "Synced '$rider/$fileName' -> '$destPath'"
                 $totalCopied++
             } catch {
@@ -179,6 +240,11 @@ if (-not [string]::IsNullOrWhiteSpace($ServerUrl)) {
 
         $files = Get-ChildItem -LiteralPath $riderSource -Filter "*.zwo" -File -ErrorAction SilentlyContinue
         foreach ($file in $files) {
+            if ($null -ne $cutoffUtc -and $file.LastWriteTimeUtc -lt $cutoffUtc) {
+                $totalSkipped++
+                continue
+            }
+
             $destPath = Join-Path $destDir $file.Name
             $srcHash = Get-FileSha256 -Path $file.FullName
             $dstHash = Get-FileSha256 -Path $destPath
@@ -200,7 +266,36 @@ if (-not [string]::IsNullOrWhiteSpace($ServerUrl)) {
     }
 }
 
-Write-Log "Sync complete: $totalCopied updated, $totalSkipped unchanged, $totalErrors errors."
+if ($null -ne $cutoffUtc) {
+    foreach ($rider in $RiderMap.Keys) {
+        $zwiftId = $RiderMap[$rider]
+        $destDir = Join-Path $ZwiftWorkoutsRoot $zwiftId
+        if (-not (Test-Path -LiteralPath $destDir)) {
+            continue
+        }
+
+        $localFiles = Get-ChildItem -LiteralPath $destDir -Filter "*.zwo" -File -ErrorAction SilentlyContinue
+        foreach ($localFile in $localFiles) {
+            if ($localFile.LastWriteTimeUtc -ge $cutoffUtc) {
+                continue
+            }
+            if (-not (Test-IsCyclingCoachWorkout -Path $localFile.FullName)) {
+                continue
+            }
+
+            try {
+                Remove-Item -LiteralPath $localFile.FullName -Force
+                Write-Log "Removed expired workout '$rider/$($localFile.Name)' (last modified $($localFile.LastWriteTime.ToString('yyyy-MM-dd')))"
+                $totalRemoved++
+            } catch {
+                Write-Log "Failed removing expired workout '$($localFile.FullName)': $($_.Exception.Message)" "ERROR"
+                $totalErrors++
+            }
+        }
+    }
+}
+
+Write-Log "Sync complete: $totalCopied updated, $totalSkipped unchanged, $totalRemoved removed, $totalErrors errors."
 
 # Keep log file under 500 lines
 try {
