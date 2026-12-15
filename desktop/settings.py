@@ -31,19 +31,19 @@ AI_PROVIDERS: list[dict[str, Any]] = [
         "help": "Free signup with no credit card, blazing fast, and reliable tool calling (~100k+ tokens/day).",
         "models": [
             {
-                "id": "llama-3.3-70b-versatile",
-                "label": "Llama 3.3 70B Versatile (Recommended — Free)",
-                "description": "Fast, dependable coaching and tool calling on Groq's free tier",
+                "id": "openai/gpt-oss-120b",
+                "label": "GPT-OSS 120B (Recommended — Free, Reasoning + Tools)",
+                "description": "Flagship 120B open-weight model on Groq (~500 tok/s, 131K ctx, tools & code interpreter)",
             },
             {
-                "id": "openai/gpt-oss-120b",
-                "label": "GPT-OSS 120B (Strongest Reasoning — Free)",
-                "description": "Deepest coaching and Playbook analysis on Groq",
+                "id": "qwen/qwen3.8-27b",
+                "label": "Qwen 3.8 27B (Fast & Balanced — Free)",
+                "description": "131K context model with strong tool calling and structured JSON",
             },
             {
                 "id": "openai/gpt-oss-20b",
                 "label": "GPT-OSS 20B (Ultra-Fast, Lightest Quota)",
-                "description": "Very fast responses with minimal daily token usage",
+                "description": "~1,000 tok/s lightweight variant with minimal daily token usage",
             },
         ],
     },
@@ -149,8 +149,17 @@ PROVIDER_MAP: dict[str, dict[str, Any]] = {p["id"]: p for p in AI_PROVIDERS}
 # Backwards-compatible list of Gemini models
 AVAILABLE_MODELS: list[dict[str, str]] = list(PROVIDER_MAP["gemini"]["models"])
 DEFAULT_PROVIDER_ID = "groq"
-DEFAULT_MODEL_ID = "llama-3.3-70b-versatile"
+DEFAULT_MODEL_ID = "openai/gpt-oss-120b"
 DEFAULT_GEMINI_MODEL_ID = "gemini-4-hydrogen"
+
+_RETIRED_GROQ_MODELS = frozenset(
+    {
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+        "deepseek-r1-distill-llama-70b",
+        "qwen/qwen3.6-27b",
+    }
+)
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "setup_complete": False,
@@ -289,6 +298,8 @@ def load_settings() -> dict[str, Any]:
     elif provider == "web_only":
         active_model = ""
     else:
+        if provider == "groq" and active_model in _RETIRED_GROQ_MODELS:
+            active_model = _default_model_for_provider("groq")
         if not active_model:
             active_model = _default_model_for_provider(provider)
     settings["ai_model"] = active_model

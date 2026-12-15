@@ -29,10 +29,17 @@ _MAX_TOOL_ROUNDS = 10
 _RETRY_BACKOFFS_SEC = (1.5, 3.5)
 
 
+def _is_payload_too_large(exc_or_msg: Any) -> bool:
+    msg = str(exc_or_msg).lower()
+    return "413" in msg or "request too large" in msg or "tokens per minute" in msg
+
+
 def _is_transient_rate_error(exc_or_msg: Any, status_code: int | None = None) -> bool:
     if status_code in (429, 502, 503, 504, 529):
         return True
     msg = str(exc_or_msg).lower()
+    if _is_payload_too_large(msg):
+        return False
     return any(
         needle in msg
         for needle in (
@@ -109,7 +116,7 @@ def _build_fallback_targets(primary: dict[str, str], cfg: dict[str, Any]) -> lis
 
     # Cross-provider fallbacks if the user saved another provider's key
     for backup_prov, backup_model in (
-        ("groq", "llama-3.3-70b-versatile"),
+        ("groq", "openai/gpt-oss-120b"),
         ("gemini", "gemini-3.5-flash-lite"),
         ("openrouter", "openrouter/free"),
     ):
@@ -129,6 +136,88 @@ def _build_fallback_targets(primary: dict[str, str], cfg: dict[str, Any]) -> lis
     return targets
 
 
+_NON_CHAT_MODEL_HINTS = (
+    "whisper",
+    "tts",
+    "orpheus",
+    "guard",
+    "embed",
+    "moderation",
+    "audio",
+    "transcribe",
+    "image",
+    "vision-only",
+)
+
+
+def fetch_live_provider_models(
+    provider: str,
+    api_key: str = "",
+    base_url: str = "",
+) -> list[dict[str, str]]:
+    """
+    Query an OpenAI-compatible provider's ``/models`` endpoint to discover chat-capable
+    models currently active on the user's API key (prevents stale/retired model IDs).
+    """
+    prov = (provider or "groq").strip().lower()
+    info = desktop_settings.PROVIDER_MAP.get(prov)
+    if not info or prov in ("gemini", "web_only"):
+        return list((info or {}).get("models") or [])
+
+    resolved_url = (
+        (base_url or info.get("base_url") or "")
+        if prov == "custom"
+        else (info.get("base_url") or base_url or "")
+    ).strip().rstrip("/")
+    if not resolved_url:
+        return []
+
+    headers = {}
+    if api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+    if prov == "openrouter":
+        headers["HTTP-Referer"] = "https://localhost/ai-cycling-coach"
+        headers["X-Title"] = "AI Cycling Coach"
+
+    try:
+        resp = httpx.get(f"{resolved_url}/models", headers=headers, timeout=15.0)
+        if not resp.is_success:
+            return []
+        raw_items = resp.json().get("data") or []
+    except Exception:
+        return []
+
+    live: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        mid = str((item or {}).get("id") or "").strip()
+        if not mid or mid in seen:
+            continue
+        low = mid.lower()
+        if any(h in low for h in _NON_CHAT_MODEL_HINTS):
+            continue
+        if prov == "openrouter" and not (mid == "openrouter/free" or mid.endswith(":free")):
+            continue
+        seen.add(mid)
+        live.append({"id": mid, "label": mid, "description": ""})
+
+    # Rank known recommended models first so the dropdown stays friendly
+    preferred_order = [m["id"] for m in (info.get("models") or [])]
+    pref_rank = {mid: idx for idx, mid in enumerate(preferred_order)}
+    live.sort(key=lambda m: (pref_rank.get(m["id"], 999), m["id"]))
+
+    if prov == "openrouter" and "openrouter/free" not in seen:
+        live.insert(
+            0,
+            {
+                "id": "openrouter/free",
+                "label": "openrouter/free (Auto-Router — Recommended)",
+                "description": "",
+            },
+        )
+    return live[:35]
+
+
 # ---------------------------------------------------------------------------
 # Provider Connection Testers (Wizard & Settings)
 # ---------------------------------------------------------------------------
@@ -138,7 +227,7 @@ def test_provider_connection(
     model: str = "",
     base_url: str = "",
 ) -> dict[str, Any]:
-    """Verify an API key / endpoint for Gemini, Groq, OpenRouter, or Custom OpenAI-compatible."""
+    """Verify an API key / endpoint and auto-discover live models if the selected model is retired."""
     prov = (provider or "groq").strip().lower()
     if prov == "web_only":
         return {"ok": True, "message": "Free Web Chat Mode requires no API key!"}
@@ -162,7 +251,14 @@ def test_provider_connection(
     if not resolved_url:
         return {"ok": False, "error": "Please enter a valid Base URL (e.g. http://localhost:11434/v1)."}
 
-    chosen_model = (model or (info.get("models") or [{}])[0].get("id") or "llama-3.3-70b-versatile").strip()
+    chosen_model = (model or (info.get("models") or [{}])[0].get("id") or "openai/gpt-oss-120b").strip()
+    live_models = fetch_live_provider_models(prov, key, resolved_url)
+    live_ids = [m["id"] for m in live_models]
+    switched_note = ""
+    if live_ids and chosen_model not in live_ids and prov != "openrouter":
+        chosen_model = live_ids[0]
+        switched_note = f" (auto-selected live model {chosen_model})"
+
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
@@ -184,7 +280,11 @@ def test_provider_connection(
         if resp.status_code == 401:
             return {"ok": False, "error": f"Invalid {info['short_name']} API key (401 Unauthorized)."}
         if not resp.is_success:
-            return {"ok": False, "error": f"{info['short_name']} HTTP {resp.status_code}: {resp.text[:240]}"}
+            return {
+                "ok": False,
+                "error": f"{info['short_name']} HTTP {resp.status_code}: {resp.text[:240]}",
+                "available_models": live_models,
+            }
         data = resp.json()
         text = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "OK").strip()
         return {
@@ -192,7 +292,8 @@ def test_provider_connection(
             "provider": prov,
             "model": chosen_model,
             "reply": text[:40],
-            "message": f"Connected to {info['short_name']} ({chosen_model})!",
+            "available_models": live_models,
+            "message": f"Connected to {info['short_name']} ({chosen_model}){switched_note}!",
         }
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
@@ -310,7 +411,7 @@ def generate_text_once(
                 if _is_transient_rate_error(exc) and attempt < len(_RETRY_BACKOFFS_SEC):
                     time.sleep(_RETRY_BACKOFFS_SEC[attempt])
                     continue
-                if _is_transient_rate_error(exc) or "404" in str(exc):
+                if _is_transient_rate_error(exc) or _is_payload_too_large(exc) or "404" in str(exc):
                     logger.warning(
                         "Provider %s (%s) unavailable (%s); trying fallback...",
                         target["provider"],
@@ -709,11 +810,15 @@ def _stream_openai_session(
     user_message: str,
 ) -> Iterator[dict[str, Any]]:
     """Run multi-round tool-calling chat turn on Groq / OpenRouter / Custom OpenAI API."""
+    is_groq = target["provider"] == "groq"
+    history_limit = 6 if is_groq else 20
     messages: list[dict[str, Any]] = [{"role": "system", "content": system_instruction}]
-    for msg in prior_messages[-20:]:
+    for msg in prior_messages[-history_limit:]:
         role = msg.get("role")
         content = str(msg.get("content") or "").strip()
         if role in ("user", "assistant") and content:
+            if is_groq and len(content) > 1500:
+                content = content[:1500] + "..."
             messages.append({"role": role, "content": content})
     messages.append({"role": "user", "content": user_message})
 
@@ -889,7 +994,9 @@ def stream_coach_turn(session_id: str, user_message: str) -> Iterator[dict[str, 
         except Exception as exc:
             last_error = str(exc)
             logger.warning("Chat failed on %s (%s): %s", target["provider"], target["model"], exc)
-            if not streamed_any_text and (_is_transient_rate_error(exc) or "404" in last_error):
+            if not streamed_any_text and (
+                _is_transient_rate_error(exc) or _is_payload_too_large(exc) or "404" in last_error
+            ):
                 continue
             yield {"type": "error", "error": last_error}
             return

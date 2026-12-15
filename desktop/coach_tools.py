@@ -175,17 +175,36 @@ def get_coaching_brief(
     """
     Bundled one-shot coaching context loader returning readiness, compact recent activities,
     active training plan, saved athlete notes, and personal playbook in a single tool call.
+    Automatically trims payload size when running on tight-TPM free tiers (e.g. Groq 8k TPM).
     """
+    cfg = desktop_settings.load_settings()
+    is_tight_tpm = str(cfg.get("ai_provider") or "").lower() == "groq"
+
     clamped_days = max(1, min(int(days), 60))
     readiness = get_current_readiness()
     recent = get_recent_activities(days=clamped_days, include_timeline=include_timeline)
     active_plan = app_db.get_active_training_plan()
     notes = app_db.get_athlete_notes(active_only=True, include_expired=False)
 
-    # Keep playbook size sensible for strict TPM free tiers like Groq if someone wrote a huge file
+    max_rides = 7 if is_tight_tpm else 15
+    compact_acts = [_compact_activity(a) for a in recent["activities"][:max_rides]]
+    if is_tight_tpm:
+        for a in compact_acts:
+            tl = a.get("timeline_summary")
+            if isinstance(tl, str) and len(tl) > 180:
+                a["timeline_summary"] = tl[:177] + "..."
+
+    max_pb_chars = 3_200 if is_tight_tpm else 12_000
     playbook_text = get_training_playbook() if include_playbook else None
-    if playbook_text and len(playbook_text) > 12_000:
-        playbook_text = playbook_text[:12_000] + "\n\n...[truncated for brevity — call get_training_playbook() for full text]"
+    if playbook_text and len(playbook_text) > max_pb_chars:
+        # Preserve the opening summary AND the closing Coaching Rules section when trimming
+        head_len = int(max_pb_chars * 0.55)
+        tail_len = max_pb_chars - head_len
+        playbook_text = (
+            playbook_text[:head_len].rstrip()
+            + "\n\n...[middle trimmed for token budget — call get_training_playbook() for full text]...\n\n"
+            + playbook_text[-tail_len:].lstrip()
+        )
 
     result: dict[str, Any] = {
         "as_of_date": readiness["as_of_date"],
@@ -193,7 +212,7 @@ def get_coaching_brief(
         "recent_7d_load": (readiness.get("recent_14d_load") or [])[-7:],
         "recent_activities_days": clamped_days,
         "recent_activities_count": recent["count"],
-        "recent_activities": [_compact_activity(a) for a in recent["activities"][:15]],
+        "recent_activities": compact_acts,
         "active_training_plan": active_plan,
         "athlete_notes": notes,
     }

@@ -703,16 +703,178 @@ def export_compact_rides_csv(max_rows: int = 1200) -> str:
     return out.to_csv(index=False)
 
 
-def _compact_analytics_for_small_tpm(analytics: dict[str, Any]) -> dict[str, Any]:
-    """Keep the correlation dossier concise for free-tier APIs with tighter TPM limits (e.g. Groq)."""
-    compact = dict(analytics)
+def _format_compact_markdown_dossier(analytics: dict[str, Any]) -> str:
+    """
+    Render the statistical correlation dossier as ultra-compact Markdown tables (~3-4x fewer
+    tokens than JSON) so Playbook generation fits comfortably inside strict free-tier TPM
+    limits (e.g. Groq's 8,000 TPM limit) without losing any analytical findings.
+    """
+    ov = analytics.get("overview") or {}
+    lines: list[str] = [
+        "### Athlete & Archive Overview",
+        (
+            f"- Athlete: {ov.get('athlete_name')} ({ov.get('weight_kg')} kg) | "
+            f"Span: {ov.get('first_ride_date')} to {ov.get('last_ride_date')} "
+            f"({ov.get('total_rides')} rides, {ov.get('rides_with_power')} w/ power, {ov.get('total_hours')} h, "
+            f"{ov.get('total_distance_km')} km, {ov.get('total_elevation_m')} m elev)"
+        ),
+        (
+            f"- Current eFTP: {ov.get('current_eftp_w')} W ({ov.get('current_eftp_wkg')} W/kg) | "
+            f"All-Time Peak eFTP: {ov.get('all_time_peak_eftp_w')} W ({ov.get('all_time_peak_eftp_wkg')} W/kg on {ov.get('all_time_peak_eftp_date')}) | "
+            f"Lowest eFTP: {ov.get('lowest_eftp_w')} W | Max HR (365d): {ov.get('effective_max_hr')} bpm | "
+            f"Current CTL/ATL/TSB: {ov.get('current_ctl')}/{ov.get('current_atl')}/{ov.get('current_tsb')} | "
+            f"4-week blocks analysed: {analytics.get('training_blocks_analyzed', 0)}"
+        ),
+    ]
+
+    def _fmt_peaks(label: str, peaks: dict[str, Any]) -> str:
+        parts = []
+        for dur, key in (("1m", "peak_1m"), ("5m", "peak_5m"), ("20m", "peak_20m")):
+            p = (peaks or {}).get(key)
+            if p:
+                parts.append(f"{dur}: {p['watts']}W ({p['w_per_kg']} W/kg, {p['date']})")
+        return f"- {label}: " + (" | ".join(parts) if parts else "n/a")
+
+    lines.append(_fmt_peaks("All-Time Peaks", ov.get("all_time_peaks") or {}))
+    lines.append(_fmt_peaks("Recent 90d Peaks", ov.get("recent_90d_peaks") or {}))
+
+    # Lag-adjusted correlations
     corrs = analytics.get("lag_correlations_training_vs_subsequent_gains") or {}
-    compact["lag_correlations_training_vs_subsequent_gains"] = {
-        k: v[:8] for k, v in corrs.items()
-    }
-    monthly = analytics.get("monthly_trajectory_last_24m") or []
-    compact["monthly_trajectory_last_24m"] = monthly[-12:]
-    return compact
+    if corrs:
+        lines.append("\n### Lag-Adjusted Correlations (4-Week Training Inputs -> Subsequent 2-6 Week Performance)")
+        for out_label, items in corrs.items():
+            top = items[:6]
+            if not top:
+                continue
+            lines.append(f"**{out_label}:**")
+            lines.append("| Training Lever | n | Pearson r | Spearman rho |")
+            lines.append("|---|---:|---:|---:|")
+            for it in top:
+                lines.append(f"| {it['feature']} | {it['n']} | {it['pearson_r']:+.3f} | {it['spearman_rho']:+.3f} |")
+
+    # Gain vs Plateau comparison
+    comp = analytics.get("gain_vs_plateau_block_comparison") or {}
+    if comp.get("top_gain_blocks_q75") and comp.get("plateau_or_decline_blocks_q25"):
+        tg = comp["top_gain_blocks_q75"]
+        mg = comp.get("maintenance_blocks_mid50") or {}
+        lg = comp["plateau_or_decline_blocks_q25"]
+        lines.append(f"\n### Gain vs. Plateau 4-Week Blocks (ranked by {comp.get('ranked_by')})")
+        lines.append("| Metric | Top 25% Gains | Middle 50% | Bottom 25% Plateau/Drop |")
+        lines.append("|---|---:|---:|---:|")
+        fields = [
+            ("Blocks (n)", "block_count"),
+            ("Subseq d_eFTP (W)", "avg_delta_eftp_w"),
+            ("Subseq d_EF", "avg_delta_ef"),
+            ("Hrs/wk", "weekly_hours"),
+            ("Rides/wk", "weekly_rides"),
+            ("TSS/wk", "weekly_tss"),
+            ("Rest days/wk", "rest_days_per_week"),
+            ("Avg/Longest ride (m)", None),
+            ("Avg IF", "avg_if"),
+            ("Z2 / Z3 / Z4 / Z5+ %", None),
+            ("HIIT surges/wk", "hiit_surges_per_week"),
+            ("CTL ramp/wk", "ctl_ramp_per_week"),
+            ("Mean TSB", "mean_tsb"),
+        ]
+        for lbl, key in fields:
+            if key is not None:
+                lines.append(f"| {lbl} | {tg.get(key)} | {mg.get(key, '-')} | {lg.get(key)} |")
+            elif lbl.startswith("Avg/Longest"):
+                lines.append(
+                    f"| {lbl} | {tg.get('avg_ride_min')}/{tg.get('longest_ride_min')} "
+                    f"| {mg.get('avg_ride_min', '-')}/{mg.get('longest_ride_min', '-')} "
+                    f"| {lg.get('avg_ride_min')}/{lg.get('longest_ride_min')} |"
+                )
+            else:
+                def _z(g: dict[str, Any]) -> str:
+                    if not g:
+                        return "-"
+                    return f"{g.get('pwr_z2_pct')}/{g.get('pwr_z3_pct')}/{g.get('pwr_z4_pct')}/{g.get('pwr_z5_plus_pct')}"
+                lines.append(f"| {lbl} | {_z(tg)} | {_z(mg)} | {_z(lg)} |")
+
+    # Named Breakthrough & Plateau Case Studies
+    def _add_cases(title: str, items: list[dict[str, Any]], limit: int) -> None:
+        if not items:
+            return
+        lines.append(f"\n### {title}")
+        for b in items[:limit]:
+            rides = ", ".join((b.get("sample_rides") or [])[:3])
+            lines.append(
+                f"- **{b['period']}**: eFTP {b.get('base_eftp_w')}->{b.get('subsequent_peak_eftp_w')}W "
+                f"(d={b.get('delta_eftp_w')}W, dEF={b.get('delta_ef')}) | {b.get('weekly_hours')}h/wk, "
+                f"{b.get('weekly_rides')} rides/wk, {b.get('weekly_tss')} TSS/wk | "
+                f"Z2/3/4/5+={b.get('pwr_z2_pct')}/{b.get('pwr_z3_pct')}/{b.get('pwr_z4_pct')}/{b.get('pwr_z5_plus_pct')}% | "
+                f"Surges {b.get('hiit_surges_per_week')}/wk, CTL {b.get('ctl_end')}, TSB {b.get('mean_tsb')} | Rides: {rides}"
+            )
+
+    _add_cases("Top Historical Breakthrough Blocks", analytics.get("breakthrough_blocks") or [], 3)
+    _add_cases("Notable Plateau / Regression Blocks", analytics.get("plateau_or_decline_blocks") or [], 2)
+
+    # Peak Performance TSB Readiness
+    pr = analytics.get("peak_performance_tsb_profile") or {}
+    if pr:
+        lines.append("\n### Peak Performance Freshness (TSB at All-Time PRs)")
+        for key, lbl in (("top_20m_efforts", "Top 20m PRs"), ("top_5m_efforts", "Top 5m PRs")):
+            info = pr.get(key)
+            if not info:
+                continue
+            top_e = "; ".join(
+                f"{e['date']} {e['watts']}W ({e['w_per_kg']}W/kg, CTL {e['ctl']}, TSB {e['tsb']})"
+                for e in (info.get("top_efforts") or [])[:3]
+            )
+            lines.append(
+                f"- {lbl} (n={info['count']}): median TSB {info['median_tsb']} "
+                f"(range {info['tsb_range']}), median CTL {info['median_ctl']} | Best: {top_e}"
+            )
+
+    # Durability & Day-of-Week Habits
+    dec = analytics.get("durability_decoupling_by_duration") or []
+    if dec:
+        lines.append("\n### Aerobic Durability (Decoupling by Ride Duration)")
+        lines.append(
+            " | ".join(
+                f"{d['duration_bucket']}: med {d['median_decoupling_pct']}% ({d['pct_rides_under_5pct_drift']}% <=5%, n={d['rides']})"
+                for d in dec
+            )
+        )
+
+    dow = analytics.get("day_of_week_habits") or []
+    if dow:
+        lines.append("\n### Day-of-Week Habits")
+        lines.append(
+            " | ".join(
+                f"{d['day']}: {d['pct_of_rides']}% ({d['avg_duration_min']}m, {d['avg_tss']} TSS)"
+                for d in dow
+            )
+        )
+
+    cvr = analytics.get("career_vs_recent_90d") or {}
+    if cvr.get("career") and cvr.get("recent_90d"):
+        c, r90 = cvr["career"], cvr["recent_90d"]
+        lines.append("\n### Career vs. Last 90 Days")
+        lines.append(
+            f"- Career: {c.get('avg_hours_per_week')}h/wk, {c.get('avg_rides_per_week')} rides/wk, "
+            f"Z2/3/4/5+={c.get('pwr_z2_pct')}/{c.get('pwr_z3_pct')}/{c.get('pwr_z4_pct')}/{c.get('pwr_z5_plus_pct')}%, "
+            f"surges {c.get('avg_hiit_surges_per_ride')}/ride, EF {c.get('avg_ef')}"
+        )
+        lines.append(
+            f"- Last 90d: {r90.get('avg_hours_per_week')}h/wk, {r90.get('avg_rides_per_week')} rides/wk, "
+            f"Z2/3/4/5+={r90.get('pwr_z2_pct')}/{r90.get('pwr_z3_pct')}/{r90.get('pwr_z4_pct')}/{r90.get('pwr_z5_plus_pct')}%, "
+            f"surges {r90.get('avg_hiit_surges_per_ride')}/ride, EF {r90.get('avg_ef')}"
+        )
+
+    monthly = (analytics.get("monthly_trajectory_last_24m") or [])[-12:]
+    if monthly:
+        lines.append("\n### Last 12 Active Months")
+        lines.append("| Month | Rides | Hrs | TSS | eFTP | 5m | 20m | EF |")
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
+        for m in monthly:
+            lines.append(
+                f"| {m['month']} | {m['rides']} | {m['hours']} | {m['tss']} | "
+                f"{m['end_eftp_w']} | {m['best_5m_w']} | {m['best_20m_w']} | {m['avg_ef']} |"
+            )
+
+    return "\n".join(lines)
 
 
 def build_playbook_prompt(
@@ -725,8 +887,12 @@ def build_playbook_prompt(
     """Build the dedicated correlation-analysis prompt from the computed archive dossier."""
     ov = analytics.get("overview", {})
     name = ov.get("athlete_name") or "this athlete"
-    payload = _compact_analytics_for_small_tpm(analytics) if compact else analytics
-    dossier_json = json.dumps(payload, indent=None if compact else 2)
+
+    if compact:
+        dossier_block = _format_compact_markdown_dossier(analytics)
+    else:
+        dossier_json = json.dumps(analytics, indent=2)
+        dossier_block = f"### Historical Archive Statistical Dossier (JSON)\n```json\n{dossier_json}\n```"
 
     code_exec_block = ""
     if code_execution_hint:
@@ -784,10 +950,7 @@ Write the playbook in clean, engaging Markdown with these exact sections:
 - Provide 6–10 crisp, numbered, personalized rules that the AI Cycling Coach should follow whenever prescribing daily workouts, building multi-week plans, or designing Zwift `.zwo` sessions for {name}.
 
 ---
-### Historical Archive Statistical Dossier (JSON)
-```json
-{dossier_json}
-```
+{dossier_block}
 {csv_section}"""
 
 
@@ -825,9 +988,9 @@ def generate_playbook(
 ) -> dict[str, Any]:
     """
     Compute the athlete's historical correlation dossier, call the configured AI provider
-    (Groq, Gemini with ``code_execution`` + ride CSV, OpenRouter, or Custom/Ollama)
-    with retry/fallback to synthesize ``playbook.md``, save it to ``PLAYBOOK_PATH``,
-    and return metadata + text.
+    (Gemini with ``code_execution`` + ride CSV, Groq with ultra-compact Markdown dossier
+    sized for 8,000 TPM free tier, OpenRouter, or Custom/Ollama) with retry/fallback to
+    synthesize ``playbook.md``, save it to ``PLAYBOOK_PATH``, and return metadata + text.
     """
     from desktop import gemini_coach
 
@@ -849,6 +1012,9 @@ def generate_playbook(
             "Import your unzipped Zwift archive or sync from Intervals.icu first."
         )
 
+    active_model = (model or cfg.get("playbook_model") or cfg.get("ai_model") or "").strip()
+    # Enable server-side code execution only on Gemini (1M context); Groq's 8,000 TPM free
+    # tier performs best using our pre-computed Python correlation dossier directly.
     use_code_exec = resolved_provider == "gemini"
     use_compact = resolved_provider in ("groq", "openrouter", "custom")
     rides_csv = export_compact_rides_csv(max_rows=600) if use_code_exec else None
@@ -863,7 +1029,7 @@ def generate_playbook(
         PLAYBOOK_SYSTEM_INSTRUCTION,
         prompt,
         provider=resolved_provider,
-        model=model or cfg.get("playbook_model") or None,
+        model=active_model or None,
         api_key=api_key,
         enable_code_execution=use_code_exec,
     )

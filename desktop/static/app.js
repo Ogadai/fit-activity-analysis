@@ -390,12 +390,15 @@
     const actDirs = z.activities_dirs || [];
     if (actDirs.length > 0) {
       pills.innerHTML = actDirs
-        .map(
-          (d) =>
-            `<button type="button" class="pill-btn" data-archive-pick="${escHtml(d.path)}">` +
-            `Use detected Zwift Activities (${d.fit_count} .fit files)` +
+        .map((d) => {
+          const parts = String(d.path || "").split(/[\\/]/).filter(Boolean);
+          const shortPath = parts.slice(-3).join("\\") || d.source;
+          return (
+            `<button type="button" class="pill-btn" data-archive-pick="${escHtml(d.path)}" title="${escHtml(d.path)}">` +
+            `Use ${escHtml(shortPath)} (${d.fit_count} .fit files)` +
             `</button>`
-        )
+          );
+        })
         .join("");
       pills.querySelectorAll("[data-archive-pick]").forEach((btn) => {
         btn.addEventListener("click", () => {
@@ -1381,13 +1384,18 @@
       const status = $("#wiz-ai-status");
       const provId = $("#wiz-provider").value;
       const modelVal = provId === "custom" ? $("#wiz-custom-model").value.trim() : $("#wiz-model").value;
-      setStatus(status, "Testing connection...");
+      setStatus(status, "Testing connection & checking live models...");
       const res = await apiJson("/api/test/provider", "POST", {
         provider: provId,
         api_key: $("#wiz-ai-key").value.trim() || "__KEEP__",
         model: modelVal,
         base_url: provId === "custom" ? $("#wiz-custom-url").value.trim() : "",
       });
+      if (Array.isArray(res.available_models) && res.available_models.length > 0 && provId !== "custom") {
+        populateModelSelect($("#wiz-model"), res.available_models, res.model || modelVal);
+      } else if (res.model && provId === "custom") {
+        $("#wiz-custom-model").value = res.model;
+      }
       setStatus(status, res.ok ? res.message : res.error, res.ok ? "ok" : "err");
     });
 
