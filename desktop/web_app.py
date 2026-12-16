@@ -94,6 +94,107 @@ def _pick_save_file_sync(
         return (str(downloads_dir / default_name), False)
 
 
+def _copy_to_system_clipboard(text: str) -> tuple[bool, str | None]:
+    """Copy UTF-8 text directly to the native Windows clipboard (no WebView2 user-gesture limits)."""
+    if os.name == "nt":
+        import ctypes
+        import time as _time
+        from ctypes import wintypes
+
+        cf_unicodetext = 13
+        gmem_moveable = 0x0002
+
+        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.windll.user32
+
+        kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        kernel32.GlobalAlloc.restype = ctypes.c_void_p
+        kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalUnlock.restype = wintypes.BOOL
+        kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalFree.restype = ctypes.c_void_p
+
+        user32.OpenClipboard.argtypes = [wintypes.HWND]
+        user32.OpenClipboard.restype = wintypes.BOOL
+        user32.EmptyClipboard.argtypes = []
+        user32.EmptyClipboard.restype = wintypes.BOOL
+        user32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
+        user32.SetClipboardData.restype = ctypes.c_void_p
+        user32.CloseClipboard.argtypes = []
+        user32.CloseClipboard.restype = wintypes.BOOL
+
+        buf = ctypes.create_unicode_buffer(text)
+        byte_len = ctypes.sizeof(buf)
+
+        h_mem = kernel32.GlobalAlloc(gmem_moveable, byte_len)
+        if not h_mem:
+            return False, "GlobalAlloc failed"
+        locked = kernel32.GlobalLock(h_mem)
+        if not locked:
+            kernel32.GlobalFree(h_mem)
+            return False, "GlobalLock failed"
+        ctypes.memmove(locked, ctypes.addressof(buf), byte_len)
+        kernel32.GlobalUnlock(h_mem)
+
+        opened = False
+        for _ in range(6):
+            if user32.OpenClipboard(None):
+                opened = True
+                break
+            _time.sleep(0.03)
+        if not opened:
+            kernel32.GlobalFree(h_mem)
+            return False, "Windows clipboard is busy"
+
+        try:
+            user32.EmptyClipboard()
+            if not user32.SetClipboardData(cf_unicodetext, h_mem):
+                kernel32.GlobalFree(h_mem)
+                return False, "SetClipboardData failed"
+            # Clipboard now owns h_mem — do not free it
+            return True, None
+        finally:
+            user32.CloseClipboard()
+
+    return False, "Native clipboard helper only implemented on Windows"
+
+
+def _copy_to_system_clipboard_with_fallback(text: str) -> tuple[bool, str | None]:
+    """Copy to Windows clipboard via Win32 API, falling back to hidden clip.exe if needed."""
+    ok, err = _copy_to_system_clipboard(text)
+    if ok:
+        return True, None
+    if os.name == "nt":
+        try:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.run(
+                ["clip.exe"],
+                input=text.encode("utf-16le"),
+                capture_output=True,
+                timeout=5,
+                creationflags=flags,
+            )
+            if proc.returncode == 0:
+                return True, None
+        except Exception as exc:
+            err = f"{err}; clip.exe fallback failed: {exc}"
+    return False, err
+
+
+async def _api_copy_clipboard(request: Request) -> JSONResponse:
+    """Write text to the OS clipboard natively so large async prompts always copy reliably."""
+    body = await request.json()
+    text = str(body.get("text") or "")
+    if not text:
+        return JSONResponse({"copied": False, "error": "Nothing to copy"}, status_code=400)
+    ok, err = await asyncio.to_thread(_copy_to_system_clipboard_with_fallback, text)
+    if ok:
+        return JSONResponse({"copied": True, "chars": len(text)})
+    return JSONResponse({"copied": False, "error": err or "Clipboard error"}, status_code=500)
+
+
 def _reveal_in_explorer(file_path: Path) -> None:
     """Reveal the saved file highlighted in Windows Explorer so it's ready to drag-and-drop."""
     try:
@@ -737,6 +838,9 @@ async def _api_web_bridge_playbook_prompt(_request: Request) -> JSONResponse:
         return JSONResponse(res)
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
+    except Exception as exc:
+        logger.exception("Failed building clipboard Playbook prompt")
+        return JSONResponse({"error": f"Could not build Playbook prompt: {exc}"}, status_code=500)
 
 
 async def _api_web_bridge_archive_csv(_request: Request) -> Response:
@@ -884,6 +988,7 @@ def create_desktop_app() -> Starlette:
         Route("/api/system/pick-folder", _api_pick_folder, methods=["POST"]),
         Route("/api/system/open-folder", _api_open_folder, methods=["POST"]),
         Route("/api/system/open-url", _api_open_external_url, methods=["POST"]),
+        Route("/api/system/copy-clipboard", _api_copy_clipboard, methods=["POST"]),
         Route("/api/import/start", _api_import_start, methods=["POST"]),
         Route("/api/import/status", _api_import_status, methods=["GET"]),
         Route("/api/sync/start", _api_sync_start, methods=["POST"]),

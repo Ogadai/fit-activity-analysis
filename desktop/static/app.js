@@ -227,19 +227,32 @@
   }
 
   async function copyToClipboard(text, toastMsg = "Copied to clipboard!") {
+    let copied = false;
+    // 1. Prefer native Windows clipboard via backend (never blocked by WebView2 async gesture expiry)
     try {
-      await navigator.clipboard.writeText(text);
+      const res = await apiJson("/api/system/copy-clipboard", "POST", { text });
+      copied = Boolean(res && res.copied);
     } catch {
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand("copy");
-      ta.remove();
+      copied = false;
     }
-    showToast(toastMsg);
+    // 2. Browser fallback (non-Windows or if backend clipboard is unavailable)
+    if (!copied) {
+      try {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      } catch {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand("copy");
+        ta.remove();
+      }
+    }
+    showToast(copied ? toastMsg : "Could not copy automatically — please try again.");
+    return copied;
   }
 
   function showToast(msg) {
@@ -1562,21 +1575,30 @@
     $("#btn-wiz-export-csv").addEventListener("click", () => handleExportArchiveCsv($("#wiz-playbook-status")));
     $("#btn-wiz-gen-playbook").addEventListener("click", () => triggerPlaybookGeneration("wizard"));
     $("#btn-wiz-copy-playbook-prompt").addEventListener("click", async () => {
+      const btn = $("#btn-wiz-copy-playbook-prompt");
       const st = $("#wiz-playbook-status");
-      const res = await apiGet("/api/web-bridge/playbook-prompt");
-      if (res.error) {
-        setStatus(st, res.error, "err");
-        return;
+      btn.disabled = true;
+      setStatus(st, "Building Playbook correlation prompt from your archive...");
+      try {
+        const res = await apiGet("/api/web-bridge/playbook-prompt");
+        if (res.error) {
+          setStatus(st, res.error, "err");
+          return;
+        }
+        await copyToClipboard(
+          res.prompt,
+          `Playbook prompt copied (${res.rides_analyzed} rides)! Attach cycling_archive.csv in your chatbot, paste, then paste the reply below.`
+        );
+        setStatus(
+          st,
+          `Copied correlation prompt (${res.rides_analyzed} rides, ${res.blocks_analyzed} blocks). Attach cycling_archive.csv in your chatbot, then paste the reply below.`,
+          "ok"
+        );
+      } catch (err) {
+        setStatus(st, `Error copying prompt: ${err.message}`, "err");
+      } finally {
+        btn.disabled = false;
       }
-      await copyToClipboard(
-        res.prompt,
-        `Playbook prompt copied (${res.rides_analyzed} rides)! Attach cycling_archive.csv in your chatbot, paste, then paste the reply below.`
-      );
-      setStatus(
-        st,
-        `Copied correlation prompt (${res.rides_analyzed} rides, ${res.blocks_analyzed} blocks). Attach cycling_archive.csv in your chatbot, then paste the reply below.`,
-        "ok"
-      );
     });
     $("#btn-wiz-toggle-paste-pb").addEventListener("click", () => {
       $("#wiz-paste-pb-wrap").classList.toggle("hidden");
@@ -1644,15 +1666,24 @@
     $("#btn-playbook-regen").addEventListener("click", () => triggerPlaybookGeneration("main"));
     $("#btn-playbook-empty-gen").addEventListener("click", () => triggerPlaybookGeneration("main"));
     $("#btn-playbook-copy-prompt").addEventListener("click", async () => {
-      const res = await apiGet("/api/web-bridge/playbook-prompt");
-      if (res.error) {
-        alert(res.error);
-        return;
+      const btn = $("#btn-playbook-copy-prompt");
+      btn.disabled = true;
+      showToast("Building Playbook correlation prompt...");
+      try {
+        const res = await apiGet("/api/web-bridge/playbook-prompt");
+        if (res.error) {
+          alert(res.error);
+          return;
+        }
+        await copyToClipboard(
+          res.prompt,
+          `Playbook prompt copied (${res.rides_analyzed} rides)! Paste into your web chatbot, then click Edit / Paste here.`
+        );
+      } catch (err) {
+        alert(`Could not build prompt: ${err.message}`);
+      } finally {
+        btn.disabled = false;
       }
-      await copyToClipboard(
-        res.prompt,
-        `Playbook prompt copied (${res.rides_analyzed} rides)! Paste into free web chat, then click Edit / Paste here.`
-      );
     });
     $("#btn-playbook-edit").addEventListener("click", () => {
       $("#playbook-editor").value = state.playbookMarkdown;

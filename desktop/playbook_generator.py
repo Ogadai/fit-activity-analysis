@@ -891,7 +891,7 @@ def build_playbook_prompt(
     if compact:
         dossier_block = _format_compact_markdown_dossier(analytics)
     else:
-        dossier_json = json.dumps(analytics, indent=2)
+        dossier_json = json.dumps(analytics, indent=2, default=str)
         dossier_block = f"### Historical Archive Statistical Dossier (JSON)\n```json\n{dossier_json}\n```"
 
     code_exec_block = ""
