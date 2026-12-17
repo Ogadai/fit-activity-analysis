@@ -32,6 +32,19 @@ if ([string]::IsNullOrWhiteSpace($ServerUrl) -and [string]::IsNullOrWhiteSpace($
 
 $scriptPath = (Resolve-Path (Join-Path $PSScriptRoot "sync-zwift-workouts.ps1")).Path
 
+$launcherDir = Join-Path $env:LOCALAPPDATA "ZwiftWorkoutSync"
+if (-not (Test-Path -LiteralPath $launcherDir)) {
+    New-Item -ItemType Directory -Path $launcherDir -Force | Out-Null
+}
+
+# Store optional sync token encrypted via Windows DPAPI instead of plaintext in VBS / CLI args
+$tokenFile = Join-Path $launcherDir "token.dpapi"
+if (-not [string]::IsNullOrWhiteSpace($Token)) {
+    $secToken = ConvertTo-SecureString -String $Token -AsPlainText -Force
+    $encToken = ConvertFrom-SecureString -SecureString $secToken
+    Set-Content -LiteralPath $tokenFile -Value $encToken -Encoding ASCII
+}
+
 $argList = @(
     "-NoProfile",
     "-WindowStyle", "Hidden",
@@ -40,9 +53,6 @@ $argList = @(
 )
 if (-not [string]::IsNullOrWhiteSpace($ServerUrl)) {
     $argList += @("-ServerUrl", "`"$ServerUrl`"")
-}
-if (-not [string]::IsNullOrWhiteSpace($Token)) {
-    $argList += @("-Token", "`"$Token`"")
 }
 if (-not [string]::IsNullOrWhiteSpace($SourceDir)) {
     $argList += @("-SourceDir", "`"$SourceDir`"")
@@ -54,10 +64,6 @@ $arguments = $argList -join " "
 
 # Create a tiny VBScript launcher so Task Scheduler runs via wscript.exe (GUI subsystem),
 # preventing the brief CMD/PowerShell window flash that can interrupt fullscreen games.
-$launcherDir = Join-Path $env:LOCALAPPDATA "ZwiftWorkoutSync"
-if (-not (Test-Path -LiteralPath $launcherDir)) {
-    New-Item -ItemType Directory -Path $launcherDir -Force | Out-Null
-}
 $vbsPath = Join-Path $launcherDir "run-hidden.vbs"
 $vbsCmd = ("powershell.exe " + $arguments).Replace('"', '""')
 $vbsContent = "CreateObject(""WScript.Shell"").Run ""$vbsCmd"", 0, False"

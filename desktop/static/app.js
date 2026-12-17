@@ -166,18 +166,41 @@
   }
 
   // -------------------------------------------------------------------------
-  // API Helpers
+  // API Helpers (Per-Launch Auth Token + JSON Enforcement)
   // -------------------------------------------------------------------------
+  const API_TOKEN = document.querySelector('meta[name="coach-api-token"]')?.getAttribute("content") || "";
+
+  // Remove the bootstrap ?token=... query parameter from the address bar immediately
+  if (window.location.search && window.location.search.includes("token=")) {
+    try {
+      window.history.replaceState({}, "", window.location.pathname || "/");
+    } catch {
+      // Ignore if running in a restricted history context
+    }
+  }
+
+  function authHeaders(extra = {}) {
+    return API_TOKEN ? { "X-Coach-Token": API_TOKEN, ...extra } : { ...extra };
+  }
+
   async function apiGet(url) {
-    const resp = await fetch(url);
+    const resp = await fetch(url, { headers: authHeaders() });
     return resp.json();
   }
 
   async function apiJson(url, method, body) {
     const resp = await fetch(url, {
       method,
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(body ?? {}),
+    });
+    return resp.json();
+  }
+
+  async function apiDelete(url) {
+    const resp = await fetch(url, {
+      method: "DELETE",
+      headers: authHeaders(),
     });
     return resp.json();
   }
@@ -536,6 +559,10 @@
       zwift_id: zwiftId,
       zwift_workouts_dir: zwiftDir,
     });
+    if (res.error) {
+      setStatus($("#wiz-step1-msg"), res.error, "err");
+      return;
+    }
     state.settings = res.settings;
     setWizardStep(2);
   }
@@ -574,6 +601,10 @@
 
   async function pickFolderInto(inputEl, title) {
     const res = await apiJson("/api/system/pick-folder", "POST", { title });
+    if (res.error) {
+      showToast(res.error);
+      return;
+    }
     if (res.path) {
       inputEl.value = res.path;
     }
@@ -797,7 +828,7 @@
       btn.addEventListener("click", async (ev) => {
         ev.stopPropagation();
         const sid = btn.dataset.delSid;
-        await fetch(`/api/chats/${encodeURIComponent(sid)}`, { method: "DELETE" });
+        await apiDelete(`/api/chats/${encodeURIComponent(sid)}`);
         state.sessions = state.sessions.filter((s) => s.id !== sid);
         if (state.activeSessionId === sid) {
           state.activeSessionId = null;
@@ -982,7 +1013,7 @@
     try {
       const resp = await fetch(`/api/chats/${encodeURIComponent(state.activeSessionId)}/stream`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ message: clean }),
       });
 
@@ -1189,7 +1220,7 @@
         .join("");
       notesBox.querySelectorAll("[data-del-note]").forEach((btn) => {
         btn.addEventListener("click", async () => {
-          await fetch(`/api/notes/${btn.dataset.delNote}`, { method: "DELETE" });
+          await apiDelete(`/api/notes/${btn.dataset.delNote}`);
           await loadPlanView();
         });
       });
@@ -1427,6 +1458,9 @@
     $("#btn-wiz-browse-zwift").addEventListener("click", () =>
       pickFolderInto($("#wiz-zwift-dir"), "Select your Zwift Workouts Folder")
     );
+    $("#wiz-zwift-dir").addEventListener("click", () =>
+      pickFolderInto($("#wiz-zwift-dir"), "Select your Zwift Workouts Folder")
+    );
     $("#btn-wiz-next-1").addEventListener("click", saveWizardStep1);
     $("#btn-wiz-back-2").addEventListener("click", () => setWizardStep(1));
     $("#btn-wiz-next-2").addEventListener("click", saveWizardStep2);
@@ -1511,6 +1545,9 @@
     });
 
     $("#btn-wiz-browse-archive").addEventListener("click", () =>
+      pickFolderInto($("#wiz-archive-path"), "Select your unzipped Strava Archive Folder")
+    );
+    $("#wiz-archive-path").addEventListener("click", () =>
       pickFolderInto($("#wiz-archive-path"), "Select your unzipped Strava Archive Folder")
     );
     $("#btn-wiz-start-import").addEventListener("click", () =>
@@ -1752,7 +1789,16 @@
     $("#btn-set-browse-zwift").addEventListener("click", () =>
       pickFolderInto($("#set-zwift-dir"), "Select your Zwift Workouts Folder")
     );
+    $("#set-zwift-dir").addEventListener("click", () =>
+      pickFolderInto($("#set-zwift-dir"), "Select your Zwift Workouts Folder")
+    );
+    $("#btn-set-clear-zwift").addEventListener("click", () => {
+      $("#set-zwift-dir").value = "";
+    });
     $("#btn-set-browse-archive").addEventListener("click", () =>
+      pickFolderInto($("#set-archive-path"), "Select your unzipped Strava Archive or Zwift Folder")
+    );
+    $("#set-archive-path").addEventListener("click", () =>
       pickFolderInto($("#set-archive-path"), "Select your unzipped Strava Archive or Zwift Folder")
     );
     $("#btn-set-import").addEventListener("click", () =>
@@ -1785,6 +1831,10 @@
         zwift_id: $("#set-zwift-id").value.trim(),
         zwift_workouts_dir: $("#set-zwift-dir").value.trim(),
       });
+      if (res.error) {
+        setStatus($("#settings-save-status"), res.error, "err");
+        return;
+      }
       state.settings = res.settings;
       $("#sidebar-athlete-name").textContent = state.settings.athlete_name
         ? `${state.settings.athlete_name}'s Coach`

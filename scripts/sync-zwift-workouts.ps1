@@ -71,15 +71,72 @@ function Get-FileSha256 {
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
+function Test-IsSafeWorkoutFilename {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    if ($Name.Contains("..") -or $Name.Contains("\") -or $Name.Contains("/") -or $Name.Contains(":")) {
+        return $false
+    }
+    if ([System.IO.Path]::GetFileName($Name) -ne $Name) {
+        return $false
+    }
+    return ($Name -match '^[A-Za-z0-9][A-Za-z0-9._ -]{0,120}\.zwo$')
+}
+
+function Read-SafeXmlDocument {
+    param([string]$Path)
+    $settings = New-Object System.Xml.XmlReaderSettings
+    $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+    $settings.XmlResolver = $null
+    $reader = $null
+    try {
+        $reader = [System.Xml.XmlReader]::Create($Path, $settings)
+        $doc = New-Object System.Xml.XmlDocument
+        $doc.XmlResolver = $null
+        $doc.Load($reader)
+        return $doc
+    } finally {
+        if ($null -ne $reader) { $reader.Dispose() }
+    }
+}
+
+function Test-IsValidWorkoutXml {
+    param([string]$Path)
+    try {
+        $doc = Read-SafeXmlDocument -Path $Path
+        return ($null -ne $doc.DocumentElement -and $doc.DocumentElement.Name -eq "workout_file")
+    } catch {
+        return $false
+    }
+}
+
+function Get-StoredSyncToken {
+    param([string]$TokenFile)
+    if (-not (Test-Path -LiteralPath $TokenFile)) { return "" }
+    $bstr = [IntPtr]::Zero
+    try {
+        $enc = (Get-Content -LiteralPath $TokenFile -Raw -Encoding ASCII).Trim()
+        if ([string]::IsNullOrWhiteSpace($enc)) { return "" }
+        $sec = ConvertTo-SecureString -String $enc
+        $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+        return [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+    } catch {
+        Write-Log "Could not decrypt stored sync token from '$TokenFile': $($_.Exception.Message)" "WARN"
+        return ""
+    } finally {
+        if ($bstr -ne [IntPtr]::Zero) {
+            [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+        }
+    }
+}
+
 function Test-IsCyclingCoachWorkout {
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { return $false }
 
     $coachPattern = '(?i)\b(ai\s+(cycling\s+)?coach|cycling[\s_-]+coach)\b'
     try {
-        $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop
-        if ([string]::IsNullOrWhiteSpace($raw)) { return $false }
-        [xml]$doc = $raw
+        $doc = Read-SafeXmlDocument -Path $Path
         $wf = $doc.workout_file
         if ($null -eq $wf) { return $false }
 
@@ -137,9 +194,14 @@ $cutoffUtc = if ($MaxAgeDays -gt 0) { (Get-Date).ToUniversalTime().AddDays(-$Max
 
 if (-not [string]::IsNullOrWhiteSpace($ServerUrl)) {
     $baseUrl = $ServerUrl.TrimEnd("/")
+    $effectiveToken = $Token
+    if ([string]::IsNullOrWhiteSpace($effectiveToken)) {
+        $tokenFile = Join-Path $logDir "token.dpapi"
+        $effectiveToken = Get-StoredSyncToken -TokenFile $tokenFile
+    }
     $headers = @{}
-    if (-not [string]::IsNullOrWhiteSpace($Token)) {
-        $headers["Authorization"] = "Bearer $Token"
+    if (-not [string]::IsNullOrWhiteSpace($effectiveToken)) {
+        $headers["Authorization"] = "Bearer $effectiveToken"
     }
 
     foreach ($rider in $RiderMap.Keys) {
@@ -148,6 +210,7 @@ if (-not [string]::IsNullOrWhiteSpace($ServerUrl)) {
         if (-not (Test-Path -LiteralPath $destDir)) {
             New-Item -ItemType Directory -Path $destDir -Force | Out-Null
         }
+        $destDirPrefix = ([System.IO.Path]::GetFullPath($destDir)).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
 
         $manifestUrl = "$baseUrl/workouts/$rider"
         $manifest = $null
@@ -172,6 +235,12 @@ if (-not [string]::IsNullOrWhiteSpace($ServerUrl)) {
 
         foreach ($item in $manifest.workouts) {
             $fileName = [string]$item.filename
+            if (-not (Test-IsSafeWorkoutFilename -Name $fileName)) {
+                Write-Log "Rejected unsafe workout filename '$fileName' from server manifest for '$rider'." "ERROR"
+                $totalErrors++
+                continue
+            }
+
             $remoteHash = ([string]$item.sha256).ToLowerInvariant()
             $remoteModifiedUtc = Parse-UtcTimestamp -Value ([string]$item.modified_at)
 
@@ -181,6 +250,13 @@ if (-not [string]::IsNullOrWhiteSpace($ServerUrl)) {
             }
 
             $destPath = Join-Path $destDir $fileName
+            $resolvedDest = [System.IO.Path]::GetFullPath($destPath)
+            if (-not $resolvedDest.StartsWith($destDirPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                Write-Log "Rejected destination path outside workouts directory for '$fileName'." "ERROR"
+                $totalErrors++
+                continue
+            }
+
             $localHash = Get-FileSha256 -Path $destPath
 
             if ($localHash -eq $remoteHash -and -not [string]::IsNullOrWhiteSpace($remoteHash)) {
@@ -192,6 +268,12 @@ if (-not [string]::IsNullOrWhiteSpace($ServerUrl)) {
             try {
                 $tmpPath = "$destPath.tmp"
                 Invoke-WebRequest -Uri $fileUrl -Headers $headers -OutFile $tmpPath -TimeoutSec 20 -UseBasicParsing
+                if (-not (Test-IsValidWorkoutXml -Path $tmpPath)) {
+                    Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+                    Write-Log "Rejected invalid XML payload downloaded from '$fileUrl'." "ERROR"
+                    $totalErrors++
+                    continue
+                }
                 Move-Item -LiteralPath $tmpPath -Destination $destPath -Force
                 if ($null -ne $remoteModifiedUtc) {
                     (Get-Item -LiteralPath $destPath).LastWriteTimeUtc = $remoteModifiedUtc

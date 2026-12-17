@@ -12,6 +12,7 @@ import json
 import re
 import shutil
 import sqlite3
+import time
 import xml.etree.ElementTree as ET
 from contextlib import closing
 from datetime import date, timedelta
@@ -25,6 +26,8 @@ from src import db as app_db
 from src import zwift_workout
 
 _MAX_QUERY_ROWS = 200
+_MAX_QUERY_SECONDS = 5.0
+_MAX_SYNC_AFTER_DAYS = 365
 _READ_ONLY_PREFIX_RE = re.compile(r"^\s*(SELECT|WITH|EXPLAIN)\b", re.IGNORECASE)
 
 
@@ -469,15 +472,20 @@ def sync_intervals_now(
         }
     analyse = desktop_settings.load_analyse_module()
     clamped_limit = max(1, min(int(limit), 200))
+    clamped_after_days = (
+        max(1, min(int(after_days), _MAX_SYNC_AFTER_DAYS))
+        if after_days is not None
+        else None
+    )
     return analyse.sync_recent_from_intervals(
         limit=clamped_limit,
-        after_days=after_days,
+        after_days=clamped_after_days,
         backfill_timelines=backfill_timelines,
     )
 
 
 def query_training_database(sql_query: str) -> dict[str, Any]:
-    """Execute a strictly read-only SQLite query against cycling.db (max 200 rows)."""
+    """Execute a strictly read-only SQLite query against cycling.db (max 200 rows, 5s timeout)."""
     cleaned = (sql_query or "").strip().rstrip(";").strip()
     if not cleaned:
         return {"error": "SQL query cannot be empty."}
@@ -492,6 +500,17 @@ def query_training_database(sql_query: str) -> dict[str, Any]:
         conn = sqlite3.connect(ro_uri, uri=True)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only = ON;")
+        deadline = time.monotonic() + _MAX_QUERY_SECONDS
+        timed_out = False
+
+        def _progress_handler() -> int:
+            nonlocal timed_out
+            if time.monotonic() > deadline:
+                timed_out = True
+                return 1
+            return 0
+
+        conn.set_progress_handler(_progress_handler, 10_000)
         try:
             cursor = conn.execute(cleaned)
             rows = cursor.fetchmany(_MAX_QUERY_ROWS + 1)
@@ -504,7 +523,14 @@ def query_training_database(sql_query: str) -> dict[str, Any]:
                 "rows": [dict(r) for r in rows],
             }
         finally:
+            conn.set_progress_handler(None, 0)
             conn.close()
+    except sqlite3.OperationalError as exc:
+        if "interrupted" in str(exc).lower():
+            return {
+                "error": f"SQL query timed out after {int(_MAX_QUERY_SECONDS)} seconds. Simplify the query or add tighter filters."
+            }
+        return {"error": f"SQLite error: {exc}"}
     except sqlite3.Error as exc:
         return {"error": f"SQLite error: {exc}"}
 

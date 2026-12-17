@@ -31,6 +31,8 @@ WORKOUT_SYNC_TOKEN: str = os.getenv("WORKOUT_SYNC_TOKEN", "").strip()
 # MCP server & scheduler settings
 MCP_HOST: str = os.getenv("MCP_HOST", "0.0.0.0")
 MCP_PORT: int = int(os.getenv("MCP_PORT", "8050"))
+MCP_AUTH_TOKEN: str = os.getenv("MCP_AUTH_TOKEN", "").strip()
+MCP_ALLOWED_HOSTS: str = os.getenv("MCP_ALLOWED_HOSTS", "").strip()
 SYNC_CRON_HOUR: int = int(os.getenv("SYNC_CRON_HOUR", "2"))
 SYNC_SOURCE: str = os.getenv("SYNC_SOURCE", "auto").strip().lower()
 
@@ -49,3 +51,4 @@ GEMINI_OPENAI_BASE_URL: str = os.getenv(
     "https://generativelanguage.googleapis.com/v1beta/openai",
 ).rstrip("/")
 GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
+GEMINI_PROXY_TOKEN: str = os.getenv("GEMINI_PROXY_TOKEN", "").strip()

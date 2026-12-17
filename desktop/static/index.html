@@ -73,7 +73,7 @@
             </label>
           </div>
           <div class="input-with-btn">
-            <input type="text" id="wiz-zwift-dir" placeholder="Zwift Workouts folder (auto-filled when detected)" />
+            <input type="text" id="wiz-zwift-dir" readonly placeholder="Zwift Workouts folder (auto-filled or click Browse...)" />
             <button type="button" class="btn btn-secondary" id="btn-wiz-browse-zwift">Browse...</button>
           </div>
           <small class="hint">When configured, any Zwift workout (<code>.zwo</code>) your coach designs is copied straight into Zwift automatically.</small>
@@ -180,7 +180,7 @@
           <label class="field" style="margin-top:12px;">
             <span>Unzipped Strava Archive Folder</span>
             <div class="input-with-btn">
-              <input type="text" id="wiz-archive-path" placeholder="Browse to your unzipped Strava export folder (containing activities.csv)..." />
+              <input type="text" id="wiz-archive-path" readonly placeholder="Click Browse Folder to select your unzipped Strava export folder..." />
               <button type="button" class="btn btn-secondary" id="btn-wiz-browse-archive">Browse Folder...</button>
               <button type="button" class="btn btn-primary" id="btn-wiz-start-import">Import Rides From Folder</button>
             </div>
@@ -633,8 +633,9 @@
               <label class="field">
                 <span>Zwift Workouts Folder</span>
                 <div class="input-with-btn">
-                  <input type="text" id="set-zwift-dir" placeholder="Auto-detected from Zwift ID" />
+                  <input type="text" id="set-zwift-dir" readonly placeholder="Auto-detected from Zwift ID" />
                   <button type="button" class="btn btn-secondary" id="btn-set-browse-zwift">Browse...</button>
+                  <button type="button" class="btn btn-ghost" id="btn-set-clear-zwift" title="Reset to auto-detection">Clear</button>
                 </div>
               </label>
             </div>
@@ -649,7 +650,7 @@
             <h3>Import Additional Ride Archive (Strava or Zwift)</h3>
             <p class="muted">Import rides from an unzipped Strava export folder or local Zwift Activities folder (duplicates are automatically skipped).</p>
             <div class="input-with-btn">
-              <input type="text" id="set-archive-path" placeholder="Select unzipped Strava archive or Zwift folder..." />
+              <input type="text" id="set-archive-path" readonly placeholder="Click Browse to select unzipped Strava archive or Zwift folder..." />
               <button type="button" class="btn btn-secondary" id="btn-set-browse-archive">Browse...</button>
               <button type="button" class="btn btn-primary" id="btn-set-import">Import</button>
             </div>

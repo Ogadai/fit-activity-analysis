@@ -668,11 +668,24 @@ def export_compact_rides_csv(max_rows: int = 1200) -> str:
     elapsed = pd.to_numeric(df.get("Elapsed Time"), errors="coerce")
     dur_min = (moving.fillna(elapsed) / 60.0).round(1)
 
+    def _neutralize_csv_formula(val: str) -> str:
+        s = val.strip()
+        if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+            return "'" + val
+        return val
+
     out = pd.DataFrame(
         {
             "date": df["activity_date_iso"].astype(str),
-            "name": df["Activity Name"].fillna("").astype(str).str.replace(",", " ", regex=False).str.slice(0, 48),
-            "type": df["Activity Type"].fillna("").astype(str),
+            "name": (
+                df["Activity Name"]
+                .fillna("")
+                .astype(str)
+                .str.replace(",", " ", regex=False)
+                .str.slice(0, 48)
+                .map(_neutralize_csv_formula)
+            ),
+            "type": df["Activity Type"].fillna("").astype(str).map(_neutralize_csv_formula),
             "dur_min": dur_min,
             "dist_km": pd.to_numeric(df.get("Distance"), errors="coerce").round(1),
             "elev_m": pd.to_numeric(df.get("Elevation Gain"), errors="coerce").round(0),

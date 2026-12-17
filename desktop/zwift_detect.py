@@ -9,10 +9,70 @@ from pathlib import Path
 from typing import Any
 
 _NUMERIC_ID_RE = re.compile(r"^\d{3,12}$")
+_WIN_DRIVE_ABS_RE = re.compile(r"^[A-Za-z]:[/\\]")
+_WIN_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
 _LOG_ID_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"Workouts[/\\](\d{4,12})", re.IGNORECASE),
     re.compile(r"(?:player_id|playerId|user_id|userId|User\s*ID)\s*[:=]\s*['\"]?(\d{4,12})", re.IGNORECASE),
 )
+
+
+def is_unsafe_local_path(raw: str) -> bool:
+    """
+    Return True if ``raw`` is a UNC/network path, Windows extended/device path
+    (``\\\\?\\...``, ``\\\\.\\...``), or otherwise unsafe local directory path.
+
+    Checked purely via string inspection BEFORE any filesystem syscall so Windows
+    never attempts an outbound SMB/WebDAV NTLM authentication.
+    """
+    val = (raw or "").strip()
+    if not val:
+        return True
+    if "\x00" in val or "\r" in val or "\n" in val:
+        return True
+    # Reject UNC paths (\\host\share, //host/share) and Windows extended/device paths (\\?\, \\.\)
+    if val.startswith(("\\\\", "//", "\\/", "/\\")):
+        return True
+    if val.lower().startswith("file:"):
+        return True
+
+    expanded = os.path.expanduser(val)
+    if expanded.startswith(("\\\\", "//", "\\/", "/\\")):
+        return True
+
+    if os.name == "nt":
+        # Require an explicit local drive root (e.g. C:\...) — rejects drive-relative C:foo and relative paths
+        if not _WIN_DRIVE_ABS_RE.match(expanded):
+            return True
+        # Reject reserved DOS device names in any path component
+        for part in re.split(r"[/\\]+", expanded[2:]):
+            stem = part.split(".", 1)[0].upper()
+            if stem in _WIN_RESERVED_NAMES:
+                return True
+    else:
+        if not os.path.isabs(expanded):
+            return True
+
+    return False
+
+
+def validate_safe_local_dir(raw: str) -> Path:
+    """Validate and return a safe local directory ``Path``, raising ``ValueError`` if unsafe."""
+    val = (raw or "").strip()
+    if is_unsafe_local_path(val):
+        raise ValueError(
+            "Network (UNC) and device paths are not permitted. Please choose a local folder on this PC."
+        )
+    return Path(os.path.normpath(os.path.abspath(os.path.expanduser(val))))
 
 
 def _safe_is_dir(path: Path) -> bool:
@@ -236,7 +296,9 @@ def resolve_zwift_workouts_destination(
     raw_dir = (custom_dir or "").strip()
 
     if raw_dir:
-        p = Path(raw_dir).expanduser()
+        if is_unsafe_local_path(raw_dir):
+            return None
+        p = Path(os.path.normpath(os.path.abspath(os.path.expanduser(raw_dir))))
         if clean_id and p.name.lower() == "workouts":
             return p / clean_id
         return p

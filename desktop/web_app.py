@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import logging
 import os
+import re
+import secrets
 import subprocess
 import sys
 import threading
@@ -15,10 +18,13 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
+from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
@@ -40,6 +46,122 @@ logger = logging.getLogger(__name__)
 # Optional native pywebview dialog callbacks registered by desktop/main.py
 _NATIVE_FOLDER_PICKER: Any | None = None
 _NATIVE_SAVE_PICKER: Any | None = None
+
+_SESSION_COOKIE_NAME = "coach_session"
+_TOKEN_HEADER_NAME = "x-coach-token"
+_LOCALHOST_HOST_RE = re.compile(r"^127\.0\.0\.1(?::\d{1,5})?$")
+
+_ALLOWED_EXTERNAL_HOSTS = frozenset(
+    {
+        "aistudio.google.com",
+        "console.groq.com",
+        "openrouter.ai",
+        "intervals.icu",
+        "www.zwift.com",
+        "www.strava.com",
+        "chatgpt.com",
+        "gemini.google.com",
+        "claude.ai",
+    }
+)
+
+# Directories explicitly approved via native folder picker, local Zwift auto-detection,
+# or pre-existing valid entries in config.json. Prevents arbitrary path injection.
+_approved_dirs_lock = threading.Lock()
+_approved_local_dirs: set[str] = set()
+
+
+def _normalize_dir_key(raw: str) -> str | None:
+    """Return a normalized path key for a safe local directory, or None if unsafe."""
+    if zwift_detect.is_unsafe_local_path(raw):
+        return None
+    norm = os.path.normpath(os.path.abspath(os.path.expanduser(raw.strip())))
+    return os.path.normcase(norm)
+
+
+def _register_approved_dir(raw: str | None) -> str | None:
+    if not raw or not str(raw).strip():
+        return None
+    key = _normalize_dir_key(str(raw))
+    if key is None:
+        return None
+    with _approved_dirs_lock:
+        _approved_local_dirs.add(key)
+    return key
+
+
+def _register_detected_zwift_dirs(env: dict[str, Any]) -> None:
+    for prof in env.get("profiles") or []:
+        _register_approved_dir(prof.get("workouts_dir"))
+    for root in env.get("workouts_roots") or []:
+        _register_approved_dir(root)
+    _register_approved_dir(env.get("default_workouts_root"))
+    for act in env.get("activities_dirs") or []:
+        _register_approved_dir(act.get("path"))
+
+
+def _is_approved_local_dir(raw: str) -> bool:
+    key = _normalize_dir_key(raw)
+    if key is None:
+        return False
+    with _approved_dirs_lock:
+        if key in _approved_local_dirs:
+            return True
+        # Also allow a numeric Zwift ID subdirectory directly inside an approved Workouts root
+        parent_key = os.path.normcase(os.path.dirname(key))
+        leaf = os.path.basename(key)
+        if leaf.isdigit() and parent_key in _approved_local_dirs:
+            return True
+    return False
+
+
+class _DesktopSecurityMiddleware(BaseHTTPMiddleware):
+    """Enforce Host, Origin, per-launch token, and Content-Type checks on the local desktop server."""
+
+    def __init__(self, app: Any, auth_token: str, allowed_hosts: set[str] | None = None) -> None:
+        super().__init__(app)
+        self._auth_token = auth_token
+        self._allowed_hosts = {h.lower() for h in allowed_hosts} if allowed_hosts else None
+
+    def _is_host_allowed(self, host_header: str) -> bool:
+        host = (host_header or "").strip().lower()
+        if not host:
+            return False
+        if self._allowed_hosts is not None:
+            return host in self._allowed_hosts
+        return bool(_LOCALHOST_HOST_RE.match(host))
+
+    async def dispatch(self, request: Request, call_next: Any) -> Response:
+        host = (request.headers.get("host") or "").strip().lower()
+        if not self._is_host_allowed(host):
+            return PlainTextResponse("Forbidden host", status_code=403)
+
+        path = request.url.path
+        if path.startswith("/api/"):
+            origin = (request.headers.get("origin") or "").strip().lower()
+            if origin and origin != f"http://{host}":
+                return JSONResponse({"error": "Forbidden origin"}, status_code=403)
+
+            sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+            if sec_fetch_site and sec_fetch_site not in {"same-origin", "none"}:
+                return JSONResponse({"error": "Cross-site requests are forbidden"}, status_code=403)
+
+            provided_token = (request.headers.get(_TOKEN_HEADER_NAME) or "").strip()
+            if not provided_token or not secrets.compare_digest(provided_token, self._auth_token):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+
+            if request.method.upper() in {"POST", "PUT", "PATCH"}:
+                content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                if content_type != "application/json":
+                    return JSONResponse(
+                        {"error": "Content-Type must be application/json"},
+                        status_code=415,
+                    )
+
+        response = await call_next(request)
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        return response
 
 
 def set_native_folder_picker(picker_fn: Any) -> None:
@@ -308,6 +430,8 @@ def _trigger_intervals_sync_background(limit: int = 30, after_days: int | None =
 async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
     """Initialize local DB tables and trigger automatic Intervals.icu startup sync."""
     cfg = desktop_settings.apply_settings_to_runtime()
+    _register_approved_dir(cfg.get("zwift_workouts_dir"))
+    _register_approved_dir(cfg.get("last_archive_dir"))
     app_db.init_db()
     chat_db.init_chat_tables()
     if app_config.CSV_PATH.is_file():
@@ -330,8 +454,11 @@ async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
 # ---------------------------------------------------------------------------
 async def _api_bootstrap(_request: Request) -> JSONResponse:
     cfg = desktop_settings.apply_settings_to_runtime()
+    _register_approved_dir(cfg.get("zwift_workouts_dir"))
+    _register_approved_dir(cfg.get("last_archive_dir"))
     readiness = coach_tools.get_current_readiness()
     zwift_env = zwift_detect.detect_zwift_environment()
+    _register_detected_zwift_dirs(zwift_env)
     plan = app_db.get_active_training_plan()
     workouts = coach_tools.list_zwift_workouts(include_preview=False)
     sessions = chat_db.list_sessions(limit=40)
@@ -375,7 +502,42 @@ async def _api_save_settings(request: Request) -> JSONResponse:
         if updates.get(secret_key) == "__KEEP__":
             updates.pop(secret_key, None)
 
+    # Do not allow arbitrary direct updates to last_archive_dir via settings API
+    updates.pop("last_archive_dir", None)
+
+    # Validate zwift_workouts_dir against UNC/device paths and require picker/auto-detected approval
+    if "zwift_workouts_dir" in updates:
+        raw_zdir = str(updates.get("zwift_workouts_dir") or "").strip()
+        if raw_zdir:
+            if zwift_detect.is_unsafe_local_path(raw_zdir):
+                return JSONResponse(
+                    {
+                        "error": (
+                            "Network (UNC) or device paths are not permitted for Zwift Workouts. "
+                            "Please select a local folder using Browse."
+                        )
+                    },
+                    status_code=400,
+                )
+            existing_zdir = str(desktop_settings.load_settings().get("zwift_workouts_dir") or "").strip()
+            existing_key = _normalize_dir_key(existing_zdir) if existing_zdir else None
+            new_key = _normalize_dir_key(raw_zdir)
+            if new_key != existing_key and not _is_approved_local_dir(raw_zdir):
+                return JSONResponse(
+                    {
+                        "error": (
+                            "Please choose your Zwift Workouts folder using the Browse button "
+                            "or the auto-detected profile selector."
+                        )
+                    },
+                    status_code=400,
+                )
+            updates["zwift_workouts_dir"] = str(zwift_detect.validate_safe_local_dir(raw_zdir))
+        else:
+            updates["zwift_workouts_dir"] = ""
+
     saved = desktop_settings.save_settings(updates)
+    _register_approved_dir(saved.get("zwift_workouts_dir"))
     return JSONResponse({"saved": True, "settings": desktop_settings.public_settings(saved)})
 
 
@@ -383,17 +545,33 @@ async def _api_test_provider(request: Request) -> JSONResponse:
     body = await request.json()
     cfg = desktop_settings.load_settings()
     provider = str(body.get("provider") or cfg.get("ai_provider") or "groq").strip().lower()
-    info = desktop_settings.PROVIDER_MAP.get(provider) or {}
+    info = desktop_settings.PROVIDER_MAP.get(provider)
+    if info is None:
+        return JSONResponse({"ok": False, "error": f"Unknown provider: {provider}"}, status_code=400)
+
     key_field = str(info.get("key_field") or "")
     raw_key = str(body.get("api_key") or "").strip()
-    if (not raw_key or raw_key == "__KEEP__") and key_field:
-        raw_key = str(cfg.get(key_field) or "")
     model = str(body.get("model") or "").strip()
-    base_url = (
-        str(body.get("base_url") or cfg.get("custom_base_url") or "").strip()
-        if provider == "custom"
-        else ""
-    )
+
+    base_url = ""
+    use_stored_key = (not raw_key or raw_key == "__KEEP__") and bool(key_field)
+    if provider == "custom":
+        saved_base_url = str(cfg.get("custom_base_url") or "").strip().rstrip("/")
+        req_base_url = str(body.get("base_url") or "").strip().rstrip("/")
+        base_url = req_base_url or saved_base_url
+        # Never send a stored API key to a caller-supplied base_url that differs from the saved one
+        if req_base_url and req_base_url != saved_base_url and use_stored_key:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "Provide the API key explicitly when testing a different custom base URL.",
+                },
+                status_code=400,
+            )
+
+    if use_stored_key:
+        raw_key = str(cfg.get(key_field) or "")
+
     result = await asyncio.to_thread(
         gemini_coach.test_provider_connection,
         provider,
@@ -425,11 +603,13 @@ async def _api_test_intervals(request: Request) -> JSONResponse:
 
 
 async def _api_zwift_detect(_request: Request) -> JSONResponse:
-    return JSONResponse(await asyncio.to_thread(zwift_detect.detect_zwift_environment))
+    env = await asyncio.to_thread(zwift_detect.detect_zwift_environment)
+    _register_detected_zwift_dirs(env)
+    return JSONResponse(env)
 
 
 async def _api_pick_folder(request: Request) -> JSONResponse:
-    """Open a native Windows folder selection dialog and return the chosen path."""
+    """Open a native Windows folder selection dialog and return the chosen local path."""
     title = "Select Folder"
     try:
         body = await request.json()
@@ -438,32 +618,51 @@ async def _api_pick_folder(request: Request) -> JSONResponse:
     except Exception:
         pass
 
+    chosen = ""
+    used_native = False
     if _NATIVE_FOLDER_PICKER is not None:
         try:
-            chosen = await asyncio.to_thread(_NATIVE_FOLDER_PICKER, title)
-            return JSONResponse({"path": chosen or "", "cancelled": not bool(chosen)})
+            chosen = str(await asyncio.to_thread(_NATIVE_FOLDER_PICKER, title) or "")
+            used_native = True
         except Exception as exc:
             logger.warning("Native pywebview folder picker failed (%s); falling back to tkinter.", exc)
+            chosen = ""
+    if not used_native:
+        def _tk_pick() -> str:
+            import tkinter as tk
+            from tkinter import filedialog
 
-    def _tk_pick() -> str:
-        import tkinter as tk
-        from tkinter import filedialog
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                root.attributes("-topmost", True)
+            except Exception:
+                pass
+            selected = filedialog.askdirectory(title=title)
+            root.destroy()
+            return selected or ""
 
-        root = tk.Tk()
-        root.withdraw()
         try:
-            root.attributes("-topmost", True)
-        except Exception:
-            pass
-        selected = filedialog.askdirectory(title=title)
-        root.destroy()
-        return selected or ""
+            chosen = await asyncio.to_thread(_tk_pick)
+        except Exception as exc:
+            return JSONResponse({"path": "", "cancelled": True, "error": str(exc)})
 
-    try:
-        chosen = await asyncio.to_thread(_tk_pick)
-        return JSONResponse({"path": chosen, "cancelled": not bool(chosen)})
-    except Exception as exc:
-        return JSONResponse({"path": "", "cancelled": True, "error": str(exc)})
+    if not chosen:
+        return JSONResponse({"path": "", "cancelled": True})
+
+    if zwift_detect.is_unsafe_local_path(chosen):
+        return JSONResponse(
+            {
+                "path": "",
+                "cancelled": True,
+                "error": "Network (UNC) folders are not supported. Please choose a local folder on this PC.",
+            },
+            status_code=400,
+        )
+
+    safe_path = str(zwift_detect.validate_safe_local_dir(chosen))
+    _register_approved_dir(safe_path)
+    return JSONResponse({"path": safe_path, "cancelled": False})
 
 
 async def _api_open_folder(request: Request) -> JSONResponse:
@@ -483,6 +682,9 @@ async def _api_open_folder(request: Request) -> JSONResponse:
     else:
         folder = desktop_settings.get_data_dir()
 
+    if zwift_detect.is_unsafe_local_path(str(folder)):
+        return JSONResponse({"opened": False, "error": "Unsafe folder path"}, status_code=400)
+
     folder.mkdir(parents=True, exist_ok=True)
     try:
         if os.name == "nt":
@@ -496,22 +698,27 @@ async def _api_open_folder(request: Request) -> JSONResponse:
         return JSONResponse({"opened": False, "path": str(folder), "error": str(exc)})
 
 
+def _is_allowed_external_url(url: str) -> bool:
+    """Strictly validate an external URL against the HTTPS hostname allowlist."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.port is not None:
+        return False
+    hostname = (parsed.hostname or "").lower()
+    return hostname in _ALLOWED_EXTERNAL_HOSTS
+
+
 async def _api_open_external_url(request: Request) -> JSONResponse:
     """Open trusted documentation/API-key/web-chat links in the user's default browser."""
     body = await request.json()
     url = str(body.get("url") or "").strip()
-    allowed_prefixes = (
-        "https://aistudio.google.com",
-        "https://console.groq.com",
-        "https://openrouter.ai",
-        "https://intervals.icu",
-        "https://www.zwift.com",
-        "https://www.strava.com",
-        "https://chatgpt.com",
-        "https://gemini.google.com",
-        "https://claude.ai",
-    )
-    if not url.startswith(allowed_prefixes):
+    if not _is_allowed_external_url(url):
         return JSONResponse({"error": "Unsupported external URL"}, status_code=400)
     webbrowser.open(url)
     return JSONResponse({"opened": True})
@@ -524,7 +731,29 @@ async def _api_import_start(request: Request) -> JSONResponse:
     if not folder_path:
         return JSONResponse({"error": "Please select your unzipped Zwift archive folder first."}, status_code=400)
 
-    target = Path(folder_path).expanduser()
+    if zwift_detect.is_unsafe_local_path(folder_path):
+        return JSONResponse(
+            {
+                "error": (
+                    "Network (UNC) or device paths are not permitted. "
+                    "Please choose a local folder on this PC using Browse."
+                )
+            },
+            status_code=400,
+        )
+
+    if not _is_approved_local_dir(folder_path):
+        return JSONResponse(
+            {
+                "error": (
+                    "Please select your archive folder using the Browse button "
+                    "(or pick a detected local Zwift folder) before importing."
+                )
+            },
+            status_code=400,
+        )
+
+    target = zwift_detect.validate_safe_local_dir(folder_path)
     if not target.exists():
         return JSONResponse({"error": f"Folder not found: {target}"}, status_code=400)
 
@@ -597,9 +826,9 @@ async def _api_sync_start(request: Request) -> JSONResponse:
     try:
         body = await request.json()
         if isinstance(body, dict):
-            limit = int(body.get("limit") or 30)
+            limit = max(1, min(int(body.get("limit") or 30), 200))
             if body.get("after_days") is not None:
-                after_days = int(body["after_days"])
+                after_days = max(1, min(int(body["after_days"]), 365))
     except Exception:
         pass
     state = _trigger_intervals_sync_background(limit=limit, after_days=after_days)
@@ -964,14 +1193,46 @@ async def _api_stream_chat(request: Request) -> Response:
     )
 
 
-async def _index(_request: Request) -> Response:
+async def _index(request: Request) -> Response:
+    expected_token: str = str(getattr(request.app.state, "auth_token", "") or "")
+    query_token = (request.query_params.get("token") or "").strip()
+    cookie_token = (request.cookies.get(_SESSION_COOKIE_NAME) or "").strip()
+
+    authed_via_query = bool(expected_token and query_token and secrets.compare_digest(query_token, expected_token))
+    authed_via_cookie = bool(expected_token and cookie_token and secrets.compare_digest(cookie_token, expected_token))
+    if not (authed_via_query or authed_via_cookie):
+        return PlainTextResponse(
+            "Access denied. Please launch AI Cycling Coach from the desktop app.",
+            status_code=403,
+        )
+
     index_file = desktop_settings.get_static_dir() / "index.html"
-    return FileResponse(index_file, media_type="text/html; charset=utf-8")
+    raw_html = index_file.read_text(encoding="utf-8")
+    meta_tag = f'  <meta name="coach-api-token" content="{html.escape(expected_token, quote=True)}" />\n</head>'
+    injected_html = raw_html.replace("</head>", meta_tag, 1)
+
+    resp = HTMLResponse(
+        injected_html,
+        headers={"Cache-Control": "no-store"},
+    )
+    if authed_via_query:
+        resp.set_cookie(
+            key=_SESSION_COOKIE_NAME,
+            value=expected_token,
+            httponly=True,
+            samesite="strict",
+            path="/",
+        )
+    return resp
 
 
-def create_desktop_app() -> Starlette:
+def create_desktop_app(
+    auth_token: str | None = None,
+    allowed_hosts: set[str] | None = None,
+) -> Starlette:
     """Construct the Starlette ASGI app serving the desktop UI and local REST/SSE APIs."""
     static_dir = desktop_settings.get_static_dir()
+    token = (auth_token or "").strip() or secrets.token_urlsafe(32)
     routes = [
         Route("/", _index, methods=["GET"]),
         Route("/api/bootstrap", _api_bootstrap, methods=["GET"]),
@@ -1012,4 +1273,16 @@ def create_desktop_app() -> Starlette:
         Route("/api/chats/{session_id}/stream", _api_stream_chat, methods=["POST"]),
         Mount("/static", app=StaticFiles(directory=str(static_dir)), name="static"),
     ]
-    return Starlette(routes=routes, lifespan=_lifespan)
+    app = Starlette(
+        routes=routes,
+        lifespan=_lifespan,
+        middleware=[
+            Middleware(
+                _DesktopSecurityMiddleware,
+                auth_token=token,
+                allowed_hosts=allowed_hosts,
+            )
+        ],
+    )
+    app.state.auth_token = token
+    return app
