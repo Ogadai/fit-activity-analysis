@@ -123,11 +123,13 @@ def _build_fallback_targets(primary: dict[str, str], cfg: dict[str, Any]) -> lis
     p = primary["provider"]
     m = primary["model"]
 
-    # Within-provider fallbacks
+    # Within-provider fallbacks (each Groq model has its own independent 8,000 TPM bucket!)
     if p == "gemini" and m != "gemini-3.5-flash-lite":
         targets.append({**primary, "model": "gemini-3.5-flash-lite"})
-    elif p == "groq" and m != "openai/gpt-oss-20b":
-        targets.append({**primary, "model": "openai/gpt-oss-20b"})
+    elif p == "groq":
+        for alt_model in ("qwen/qwen3.8-27b", "openai/gpt-oss-20b", "openai/gpt-oss-120b"):
+            if alt_model != m:
+                targets.append({**primary, "model": alt_model})
     elif p == "openrouter" and m != "openrouter/free":
         targets.append({**primary, "model": "openrouter/free"})
 
@@ -734,7 +736,9 @@ def _stream_gemini_session(
 def _run_openai_streaming_round(
     target: dict[str, str],
     messages: list[dict[str, Any]],
-    tools: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None,
+    *,
+    allow_reasoning_effort: bool = True,
 ) -> Iterator[tuple[str, Any]]:
     headers = {"Content-Type": "application/json"}
     if target["api_key"]:
@@ -746,10 +750,18 @@ def _run_openai_streaming_round(
     payload: dict[str, Any] = {
         "model": target["model"],
         "messages": messages,
-        "tools": tools,
-        "tool_choice": "auto",
         "stream": True,
     }
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+
+    # Keep Groq free-tier reasoning models (gpt-oss-120b/20b) from burning 3,000+ hidden
+    # reasoning tokens against the strict 8,000 TPM ceiling.
+    if target["provider"] == "groq":
+        payload["max_tokens"] = 1800
+        if allow_reasoning_effort and "gpt-oss" in target["model"].lower():
+            payload["reasoning_effort"] = "low"
 
     text_parts: list[str] = []
     calls_by_idx: dict[int, dict[str, Any]] = {}
@@ -839,17 +851,23 @@ def _stream_openai_session(
             messages.append({"role": role, "content": content})
     messages.append({"role": "user", "content": user_message})
 
-    tools = coach_tools.openai_tool_declarations(compact=is_groq)
+    tools: list[dict[str, Any]] | None = coach_tools.openai_tool_declarations(compact=is_groq)
     all_text_parts: list[str] = []
     tool_call_log: list[dict[str, Any]] = []
     prov_label = desktop_settings.PROVIDER_MAP.get(target["provider"], {}).get("short_name", target["provider"])
+    allow_reasoning_effort = True
 
     for _rnd in range(_MAX_TOOL_ROUNDS):
         round_result: dict[str, Any] | None = None
         for attempt in range(len(_RETRY_BACKOFFS_SEC) + 1):
             emitted_any_text = False
             try:
-                for ev_kind, payload in _run_openai_streaming_round(target, messages, tools):
+                for ev_kind, payload in _run_openai_streaming_round(
+                    target,
+                    messages,
+                    tools,
+                    allow_reasoning_effort=allow_reasoning_effort,
+                ):
                     if ev_kind == "text":
                         emitted_any_text = True
                         all_text_parts.append(payload)
@@ -858,6 +876,15 @@ def _stream_openai_session(
                         round_result = payload
                 break
             except Exception as exc:
+                err_low = str(exc).lower()
+                # Recover cleanly if a model rejects reasoning_effort or emits malformed tool JSON
+                if not emitted_any_text and allow_reasoning_effort and "reasoning_effort" in err_low:
+                    allow_reasoning_effort = False
+                    continue
+                if not emitted_any_text and tools and ("tool_use_failed" in err_low or "failed to call a function" in err_low):
+                    logger.warning("%s (%s) returned tool_use_failed; retrying cleanly without tools.", prov_label, target["model"])
+                    tools = None
+                    continue
                 if _is_transient_rate_error(exc) and not emitted_any_text and attempt < len(_RETRY_BACKOFFS_SEC):
                     wait_s = _extract_retry_wait_sec(exc, _RETRY_BACKOFFS_SEC[attempt])
                     yield {"type": "status", "message": f"{prov_label} rate-limited — retrying in {wait_s:.1f}s..."}
@@ -869,6 +896,9 @@ def _stream_openai_session(
             break
         fcalls = round_result.get("function_calls") or []
         if not fcalls:
+            # If a reasoning model produced an empty stream with no tool calls, trigger fallback
+            if not "".join(all_text_parts).strip():
+                raise RuntimeError(f"Empty response from {target['model']} (retryable)")
             break
 
         # Append assistant tool_calls message
@@ -1022,7 +1052,10 @@ def stream_coach_turn(session_id: str, user_message: str) -> Iterator[dict[str, 
             last_error = str(exc)
             logger.warning("Chat failed on %s (%s): %s", target["provider"], target["model"], exc)
             if not streamed_any_text and (
-                _is_transient_rate_error(exc) or _is_payload_too_large(exc) or "404" in last_error
+                _is_transient_rate_error(exc)
+                or _is_payload_too_large(exc)
+                or "empty response" in last_error.lower()
+                or "404" in last_error
             ):
                 continue
             yield {"type": "error", "error": last_error}
