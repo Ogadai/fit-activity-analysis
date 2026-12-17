@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import secrets
 import socket
 import sys
 import threading
@@ -54,11 +55,15 @@ def _find_free_port(preferred: int = 8765) -> int:
     raise RuntimeError("Could not allocate a free localhost port.")
 
 
-def _wait_for_server(url: str, timeout_sec: float = 15.0) -> bool:
+def _wait_for_server(url: str, auth_token: str, timeout_sec: float = 15.0) -> bool:
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
         try:
-            with urllib.request.urlopen(f"{url}/api/settings", timeout=1.0) as resp:
+            req = urllib.request.Request(
+                f"{url}/api/settings",
+                headers={"X-Coach-Token": auth_token},
+            )
+            with urllib.request.urlopen(req, timeout=1.0) as resp:
                 if resp.status == 200:
                     return True
         except Exception:
@@ -105,9 +110,14 @@ def main() -> None:
     _configure_logging()
     port = _find_free_port(preferred=args.port)
     url = f"http://127.0.0.1:{port}"
+    auth_token = secrets.token_urlsafe(32)
+    launch_url = f"{url}/?token={auth_token}"
     logger.info("Starting AI Cycling Coach desktop server at %s (data dir: %s)", url, desktop_settings.get_data_dir())
 
-    app = web_app.create_desktop_app()
+    app = web_app.create_desktop_app(
+        auth_token=auth_token,
+        allowed_hosts={f"127.0.0.1:{port}"},
+    )
     uv_config = uvicorn.Config(
         app,
         host="127.0.0.1",
@@ -121,11 +131,13 @@ def main() -> None:
     server_thread = threading.Thread(target=server.run, daemon=True, name="coach-uvicorn")
     server_thread.start()
 
-    if not _wait_for_server(url):
+    if not _wait_for_server(url, auth_token):
         logger.error("Local server did not start within 15 seconds.")
         sys.exit(1)
 
     if args.no_open:
+        if sys.stdout is not None and sys.stdout.isatty():
+            print(f"Open in browser: {launch_url}")
         try:
             server_thread.join()
         except KeyboardInterrupt:
@@ -183,7 +195,7 @@ def main() -> None:
 
             win = webview.create_window(
                 title="AI Cycling Coach",
-                url=url,
+                url=launch_url,
                 width=1280,
                 height=840,
                 min_size=(960, 640),
@@ -197,7 +209,7 @@ def main() -> None:
             logger.warning("Could not open native desktop window (%s); falling back to browser.", exc)
 
     # Browser fallback
-    webbrowser.open(url)
+    webbrowser.open(launch_url)
     try:
         while server_thread.is_alive():
             time.sleep(0.5)

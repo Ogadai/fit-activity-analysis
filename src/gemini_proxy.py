@@ -23,6 +23,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import secrets
 import threading
 from collections import OrderedDict
 from collections.abc import AsyncIterator
@@ -438,14 +439,23 @@ def patch_non_streaming_response(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
-def _build_upstream_headers(request: Request) -> dict[str, str]:
+def _extract_bearer_token(request: Request) -> str:
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.startswith("Bearer "):
+        return auth_header[7:].strip()
+    return ""
+
+
+def _build_upstream_headers(request: Request, override_bearer: str | None = None) -> dict[str, str]:
     headers: dict[str, str] = {}
     for key, value in request.headers.items():
         if key.lower() in _HOP_BY_HOP_REQUEST_HEADERS:
             continue
+        if override_bearer is not None and key.lower() == "authorization":
+            continue
         headers[key] = value
-    if "authorization" not in {k.lower() for k in headers} and config.GEMINI_API_KEY:
-        headers["Authorization"] = f"Bearer {config.GEMINI_API_KEY}"
+    if override_bearer is not None:
+        headers["Authorization"] = f"Bearer {override_bearer}"
     return headers
 
 
@@ -493,7 +503,42 @@ async def _stream_patched_sse(
 
 
 async def gemini_proxy_endpoint(request: Request) -> Response:
-    """Forward ``/gemini/v1/{path}`` requests to Gemini's OpenAI-compatible API."""
+    """Forward authenticated ``/gemini/v1/{path}`` requests to Gemini's OpenAI-compatible API."""
+    # Require Bearer authentication so /gemini/v1 is never an open relay on the owner's GEMINI_API_KEY
+    provided_token = _extract_bearer_token(request)
+    proxy_secret = (getattr(config, "GEMINI_PROXY_TOKEN", "") or "").strip()
+    override_bearer: str | None = None
+    if proxy_secret:
+        if not provided_token or not secrets.compare_digest(provided_token, proxy_secret):
+            return Response(
+                content=json.dumps({"error": {"message": "Unauthorized"}}),
+                status_code=401,
+                media_type="application/json",
+            )
+        if not config.GEMINI_API_KEY:
+            return Response(
+                content=json.dumps({"error": {"message": "Server GEMINI_API_KEY is not configured"}}),
+                status_code=500,
+                media_type="application/json",
+            )
+        override_bearer = config.GEMINI_API_KEY
+    else:
+        if not provided_token:
+            return Response(
+                content=json.dumps({"error": {"message": "Missing Authorization Bearer token"}}),
+                status_code=401,
+                media_type="application/json",
+            )
+
+    if request.method.upper() in {"POST", "PUT", "PATCH"}:
+        req_ct = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        if req_ct != "application/json":
+            return Response(
+                content=json.dumps({"error": {"message": "Content-Type must be application/json"}}),
+                status_code=415,
+                media_type="application/json",
+            )
+
     subpath = request.path_params.get("path", "").lstrip("/")
     base = config.GEMINI_OPENAI_BASE_URL.rstrip("/")
     target_url = f"{base}/{subpath}" if subpath else base
@@ -505,7 +550,7 @@ async def gemini_proxy_endpoint(request: Request) -> Response:
     )
 
     body = await request.body()
-    headers = _build_upstream_headers(request)
+    headers = _build_upstream_headers(request, override_bearer=override_bearer)
 
     if is_chat_completions and body:
         try:

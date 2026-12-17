@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import logging
 import re
+import secrets
 import sqlite3
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, closing
 from datetime import date, timedelta
@@ -13,11 +15,12 @@ from typing import Any
 import uvicorn
 from mcp.server.fastmcp import FastMCP
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
 
-from src import config, db, gemini_proxy, scheduler, zwift_workout
+from src import config, db, gemini_proxy, http_security, scheduler, zwift_workout
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +57,8 @@ mcp = FastMCP(
 )
 
 _MAX_QUERY_ROWS = 200
+_MAX_QUERY_SECONDS = 5.0
+_MAX_SYNC_AFTER_DAYS = 365
 _READ_ONLY_PREFIX_RE = re.compile(r"^\s*(SELECT|WITH|EXPLAIN)\b", re.IGNORECASE)
 
 
@@ -143,16 +148,14 @@ def get_zwift_workout_guide() -> str:
 def save_zwift_workout(
     filename: str,
     zwo_xml: str,
-    rider: str | None = None,
     overwrite: bool = True,
 ) -> dict[str, Any]:
     """
-    Validate a Zwift workout XML string against the .zwo schema and save it to the
-    rider's Zwift workouts staging folder (e.g. 'andy' or 'chris').
+    Validate a Zwift workout XML string against the .zwo schema and save it to this
+    rider's Zwift workouts staging folder (pinned to this server's configured RIDER_NAME).
 
     - filename: Descriptive name (e.g. '2026-12-06_sweet_spot_ignition.zwo'). '.zwo' is added automatically if omitted.
     - zwo_xml: Complete UTF-8 XML document with root <workout_file>. Power values must be FTP fractions (e.g. 0.88), not watts.
-    - rider: Optional rider folder name (defaults to this server's configured RIDER_NAME).
     - overwrite: Whether to overwrite an existing file with the same name (default True).
 
     If validation fails, returns saved=False with a detailed 'errors' list — fix all errors
@@ -168,19 +171,19 @@ def save_zwift_workout(
     return zwift_workout.save_workout_file(
         filename=filename,
         zwo_xml=zwo_xml,
-        rider=rider,
+        rider=config.RIDER_NAME,
         effective_ftp=effective_ftp,
         overwrite=overwrite,
     )
 
 
 @mcp.tool()
-def list_zwift_workouts(rider: str | None = None) -> dict[str, Any]:
+def list_zwift_workouts() -> dict[str, Any]:
     """
-    List staged Zwift (.zwo) workout files saved for the rider (defaults to configured RIDER_NAME).
+    List staged Zwift (.zwo) workout files saved for this server's configured RIDER_NAME.
     """
     try:
-        return zwift_workout.list_workout_files(rider=rider)
+        return zwift_workout.list_workout_files(rider=config.RIDER_NAME)
     except ValueError as exc:
         return {"error": str(exc)}
 
@@ -440,9 +443,14 @@ def sync_activities_now(
     already-synced activities in the lookback window that do not yet have one.
     """
     clamped_limit = max(1, min(int(limit), 200))
+    clamped_after_days = (
+        max(1, min(int(after_days), _MAX_SYNC_AFTER_DAYS))
+        if after_days is not None
+        else None
+    )
     return scheduler.run_sync(
         limit=clamped_limit,
-        after_days=after_days,
+        after_days=clamped_after_days,
         source=source,
         backfill_timelines=backfill_timelines,
     )
@@ -455,13 +463,18 @@ def sync_intervals_now(
     backfill_timelines: bool = False,
 ) -> dict[str, Any]:
     """
-    Trigger an immediate Intervals.icu API sync for recent activities (default limit: 30, lookback: 90 days).
+    Trigger an immediate Intervals.icu API sync for recent activities (default limit: 30, lookback: 90 days, max 365 days).
     Set backfill_timelines=True to also compile timelines for already-synced activities missing one.
     """
     clamped_limit = max(1, min(int(limit), 200))
+    clamped_after_days = (
+        max(1, min(int(after_days), _MAX_SYNC_AFTER_DAYS))
+        if after_days is not None
+        else None
+    )
     return scheduler.run_sync(
         limit=clamped_limit,
-        after_days=after_days,
+        after_days=clamped_after_days,
         source="intervals",
         backfill_timelines=backfill_timelines,
     )
@@ -478,7 +491,7 @@ def sync_strava_now(limit: int = 30) -> dict[str, Any]:
 def query_training_database(sql_query: str) -> dict[str, Any]:
     """
     Execute a read-only SQLite query (SELECT / WITH / EXPLAIN) against cycling.db.
-    Results are capped at 200 rows.
+    Results are capped at 200 rows and execution is limited to 5 seconds.
     """
     cleaned = sql_query.strip().rstrip(";").strip()
     if not cleaned:
@@ -489,11 +502,17 @@ def query_training_database(sql_query: str) -> dict[str, Any]:
         return {"error": "Only read-only SELECT, WITH, or EXPLAIN queries are permitted."}
 
     db.init_db()
-    ro_uri = f"file:{config.DB_PATH.resolve()}?mode=ro"
+    ro_uri = f"file:{config.DB_PATH.resolve().as_posix()}?mode=ro"
     try:
         conn = sqlite3.connect(ro_uri, uri=True)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only = ON;")
+        deadline = time.monotonic() + _MAX_QUERY_SECONDS
+
+        def _progress_handler() -> int:
+            return 1 if time.monotonic() > deadline else 0
+
+        conn.set_progress_handler(_progress_handler, 10_000)
         try:
             cursor = conn.execute(cleaned)
             rows = cursor.fetchmany(_MAX_QUERY_ROWS + 1)
@@ -506,7 +525,14 @@ def query_training_database(sql_query: str) -> dict[str, Any]:
                 "rows": [dict(r) for r in rows],
             }
         finally:
+            conn.set_progress_handler(None, 0)
             conn.close()
+    except sqlite3.OperationalError as exc:
+        if "interrupted" in str(exc).lower():
+            return {
+                "error": f"SQL query timed out after {int(_MAX_QUERY_SECONDS)} seconds. Simplify the query or add tighter filters."
+            }
+        return {"error": f"SQLite error: {exc}"}
     except sqlite3.Error as exc:
         return {"error": f"SQLite error: {exc}"}
 
@@ -722,14 +748,15 @@ async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
 
 
 def _is_workout_sync_authorized(request: Request) -> bool:
-    """Verify optional bearer token on HTTP workout sync endpoints."""
+    """Verify optional Authorization: Bearer token on HTTP workout sync endpoints (header-only)."""
     expected = config.WORKOUT_SYNC_TOKEN
     if not expected:
         return True
     auth_header = request.headers.get("authorization", "")
-    if auth_header.startswith("Bearer ") and auth_header[7:].strip() == expected:
-        return True
-    return request.query_params.get("token", "").strip() == expected
+    if not auth_header.startswith("Bearer "):
+        return False
+    provided = auth_header[7:].strip()
+    return bool(provided) and secrets.compare_digest(provided, expected)
 
 
 async def _http_list_workouts(request: Request) -> Response:
@@ -783,6 +810,7 @@ def create_app() -> Starlette:
     return Starlette(
         routes=[proxy_route, *workout_routes, *http_app.routes, *sse_app.routes],
         lifespan=_lifespan,
+        middleware=[Middleware(http_security.ServerSecurityMiddleware)],
     )
 
 

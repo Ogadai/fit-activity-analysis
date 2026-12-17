@@ -64,6 +64,9 @@ def resolve_sync_source(explicit_source: str | None = None) -> str:
     return "none"
 
 
+_MAX_SYNC_AFTER_DAYS = 365
+
+
 def run_sync(
     limit: int = 30,
     after_days: int | None = None,
@@ -76,16 +79,23 @@ def run_sync(
         logger.info("Scheduled sync skipped (SYNC_SOURCE=none).")
         return {"source": "none", "fetched": 0, "db_inserted": 0}
 
+    clamped_limit = max(1, min(int(limit), 200))
+    clamped_after_days = (
+        max(1, min(int(after_days), _MAX_SYNC_AFTER_DAYS))
+        if after_days is not None
+        else None
+    )
+
     try:
         module = _get_analyse_module()
         if resolved == "intervals":
             result = module.sync_recent_from_intervals(
-                limit=limit,
-                after_days=after_days,
+                limit=clamped_limit,
+                after_days=clamped_after_days,
                 backfill_timelines=backfill_timelines,
             )
         else:
-            result = module.sync_recent_from_api(limit=limit, after_days=after_days)
+            result = module.sync_recent_from_api(limit=clamped_limit, after_days=clamped_after_days)
         logger.info("%s sync completed: %s", resolved.capitalize(), result)
         return result or {"source": resolved, "fetched": 0, "db_inserted": 0}
     except Exception as exc:

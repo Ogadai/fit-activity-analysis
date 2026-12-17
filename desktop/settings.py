@@ -8,13 +8,28 @@ without modifying any files used by the Docker deployment.
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import json
+import logging
 import os
 import re
 import sys
 from pathlib import Path
 from typing import Any
+
+from desktop import zwift_detect
+
+logger = logging.getLogger(__name__)
+
+_SECRET_FIELDS: tuple[str, ...] = (
+    "groq_api_key",
+    "gemini_api_key",
+    "openrouter_api_key",
+    "custom_api_key",
+    "intervals_api_key",
+)
+_DPAPI_PREFIX = "dpapi:"
 
 # Multi-provider AI catalog (tailored for non-technical friends: free options + zero-key web mode)
 AI_PROVIDERS: list[dict[str, Any]] = [
@@ -237,6 +252,118 @@ def _mask_key(raw: str) -> str:
     return "••••"
 
 
+def _dpapi_protect(plaintext: str) -> str:
+    """Encrypt a secret string using Windows DPAPI (current-user scope), returning ``dpapi:<b64>``."""
+    if not plaintext or os.name != "nt":
+        return plaintext
+    if plaintext.startswith(_DPAPI_PREFIX):
+        return plaintext
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _DATA_BLOB(ctypes.Structure):
+            _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+        crypt32 = ctypes.windll.crypt32
+        kernel32 = ctypes.windll.kernel32
+        crypt32.CryptProtectData.argtypes = [
+            ctypes.POINTER(_DATA_BLOB),
+            wintypes.LPCWSTR,
+            ctypes.POINTER(_DATA_BLOB),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(_DATA_BLOB),
+        ]
+        crypt32.CryptProtectData.restype = wintypes.BOOL
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+
+        raw = plaintext.encode("utf-8")
+        buf = ctypes.create_string_buffer(raw, len(raw))
+        in_blob = _DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+        out_blob = _DATA_BLOB()
+
+        # CRYPTPROTECT_UI_FORBIDDEN = 0x01
+        ok = crypt32.CryptProtectData(
+            ctypes.byref(in_blob),
+            "CyclingCoach",
+            None,
+            None,
+            None,
+            0x01,
+            ctypes.byref(out_blob),
+        )
+        if not ok:
+            logger.warning("DPAPI CryptProtectData failed (error %s); storing plaintext.", ctypes.GetLastError())
+            return plaintext
+        try:
+            protected = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+            return _DPAPI_PREFIX + base64.b64encode(protected).decode("ascii")
+        finally:
+            kernel32.LocalFree(out_blob.pbData)
+    except Exception as exc:
+        logger.warning("DPAPI encryption unavailable (%s); storing plaintext.", exc)
+        return plaintext
+
+
+def _dpapi_unprotect(stored: str) -> str:
+    """Decrypt a ``dpapi:<b64>`` secret string on Windows; passes legacy plaintext through unchanged."""
+    val = str(stored or "")
+    if not val.startswith(_DPAPI_PREFIX):
+        return val
+    if os.name != "nt":
+        logger.warning("Encrypted DPAPI secret cannot be decrypted on non-Windows OS.")
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _DATA_BLOB(ctypes.Structure):
+            _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+        crypt32 = ctypes.windll.crypt32
+        kernel32 = ctypes.windll.kernel32
+        crypt32.CryptUnprotectData.argtypes = [
+            ctypes.POINTER(_DATA_BLOB),
+            ctypes.POINTER(wintypes.LPWSTR),
+            ctypes.POINTER(_DATA_BLOB),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(_DATA_BLOB),
+        ]
+        crypt32.CryptUnprotectData.restype = wintypes.BOOL
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+
+        raw = base64.b64decode(val[len(_DPAPI_PREFIX):])
+        buf = ctypes.create_string_buffer(raw, len(raw))
+        in_blob = _DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+        out_blob = _DATA_BLOB()
+
+        ok = crypt32.CryptUnprotectData(
+            ctypes.byref(in_blob),
+            None,
+            None,
+            None,
+            None,
+            0x01,
+            ctypes.byref(out_blob),
+        )
+        if not ok:
+            logger.warning("DPAPI CryptUnprotectData failed (error %s).", ctypes.GetLastError())
+            return ""
+        try:
+            return ctypes.string_at(out_blob.pbData, out_blob.cbData).decode("utf-8")
+        finally:
+            kernel32.LocalFree(out_blob.pbData)
+    except Exception as exc:
+        logger.warning("DPAPI decryption failed (%s).", exc)
+        return ""
+
+
 def load_settings() -> dict[str, Any]:
     """Load persisted settings merged with defaults."""
     cfg_path = get_config_path()
@@ -250,6 +377,18 @@ def load_settings() -> dict[str, Any]:
                 settings.update(loaded)
         except Exception:
             pass
+
+    # Decrypt DPAPI-protected API keys (legacy plaintext values pass through transparently)
+    for secret_key in _SECRET_FIELDS:
+        if settings.get(secret_key):
+            settings[secret_key] = _dpapi_unprotect(str(settings.get(secret_key) or ""))
+
+    # Reject any unsafe/UNC paths persisted in config.json before anything touches the filesystem
+    for path_key in ("zwift_workouts_dir", "last_archive_dir"):
+        raw_p = str(settings.get(path_key) or "").strip()
+        if raw_p and zwift_detect.is_unsafe_local_path(raw_p):
+            logger.warning("Ignoring unsafe persisted path in %s.", path_key)
+            settings[path_key] = ""
 
     # Upgrade legacy config files that only had gemini_api_key without ai_provider
     if "ai_provider" not in raw_loaded and raw_loaded.get("gemini_api_key"):
@@ -320,10 +459,27 @@ def save_settings(updates: dict[str, Any]) -> dict[str, Any]:
     elif prov == "custom" and current.get("ai_model"):
         current["custom_model"] = current["ai_model"]
 
+    # Reject unsafe/UNC directory paths before persisting
+    for path_key in ("zwift_workouts_dir", "last_archive_dir"):
+        raw_p = str(current.get(path_key) or "").strip()
+        if raw_p and zwift_detect.is_unsafe_local_path(raw_p):
+            current[path_key] = ""
+
+    # Encrypt secrets at rest using Windows DPAPI before writing config.json
+    to_write = dict(current)
+    for secret_key in _SECRET_FIELDS:
+        raw_secret = str(to_write.get(secret_key) or "").strip()
+        to_write[secret_key] = _dpapi_protect(raw_secret) if raw_secret else ""
+
     cfg_path = get_config_path()
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = cfg_path.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(current, indent=2), encoding="utf-8")
+    tmp_path.write_text(json.dumps(to_write, indent=2), encoding="utf-8")
+    if os.name != "nt":
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
     tmp_path.replace(cfg_path)
 
     cleaned = load_settings()

@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, closing
 from datetime import date, timedelta
@@ -18,9 +19,10 @@ from typing import Any
 import uvicorn
 from mcp.server.fastmcp import FastMCP
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
 from starlette.routing import Route
 
-from src import config, db, gemini_proxy, scheduler
+from src import config, db, gemini_proxy, http_security, scheduler
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +56,8 @@ mcp = FastMCP(
 )
 
 _MAX_QUERY_ROWS = 200
+_MAX_QUERY_SECONDS = 5.0
+_MAX_SYNC_AFTER_DAYS = 365
 _READ_ONLY_PREFIX_RE = re.compile(r"^\s*(SELECT|WITH|EXPLAIN)\b", re.IGNORECASE)
 
 
@@ -483,9 +487,14 @@ def sync_activities_now(
     this cleanly returns fetched=0 until a device provider is configured.
     """
     clamped_limit = max(1, min(int(limit), 200))
+    clamped_after_days = (
+        max(1, min(int(after_days), _MAX_SYNC_AFTER_DAYS))
+        if after_days is not None
+        else None
+    )
     return scheduler.run_sync(
         limit=clamped_limit,
-        after_days=after_days,
+        after_days=clamped_after_days,
         source=source,
         backfill_timelines=backfill_timelines,
     )
@@ -499,9 +508,14 @@ def sync_intervals_now(
 ) -> dict[str, Any]:
     """Trigger an immediate Intervals.icu API sync for recent device-tracked activities."""
     clamped_limit = max(1, min(int(limit), 200))
+    clamped_after_days = (
+        max(1, min(int(after_days), _MAX_SYNC_AFTER_DAYS))
+        if after_days is not None
+        else None
+    )
     return scheduler.run_sync(
         limit=clamped_limit,
-        after_days=after_days,
+        after_days=clamped_after_days,
         source="intervals",
         backfill_timelines=backfill_timelines,
     )
@@ -519,7 +533,7 @@ def query_training_database(sql_query: str) -> dict[str, Any]:
     """
     Execute a read-only SQLite query (SELECT / WITH / EXPLAIN) against the user's
     training database (tables: workout_logs, activities, activity_timelines,
-    training_plans, athlete_notes). Results are capped at 200 rows.
+    training_plans, athlete_notes). Results are capped at 200 rows and 5 seconds.
     """
     cleaned = sql_query.strip().rstrip(";").strip()
     if not cleaned:
@@ -530,11 +544,17 @@ def query_training_database(sql_query: str) -> dict[str, Any]:
         return {"error": "Only read-only SELECT, WITH, or EXPLAIN queries are permitted."}
 
     db.init_db()
-    ro_uri = f"file:{config.DB_PATH.resolve()}?mode=ro"
+    ro_uri = f"file:{config.DB_PATH.resolve().as_posix()}?mode=ro"
     try:
         conn = sqlite3.connect(ro_uri, uri=True)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only = ON;")
+        deadline = time.monotonic() + _MAX_QUERY_SECONDS
+
+        def _progress_handler() -> int:
+            return 1 if time.monotonic() > deadline else 0
+
+        conn.set_progress_handler(_progress_handler, 10_000)
         try:
             cursor = conn.execute(cleaned)
             rows = cursor.fetchmany(_MAX_QUERY_ROWS + 1)
@@ -547,7 +567,14 @@ def query_training_database(sql_query: str) -> dict[str, Any]:
                 "rows": [dict(r) for r in rows],
             }
         finally:
+            conn.set_progress_handler(None, 0)
             conn.close()
+    except sqlite3.OperationalError as exc:
+        if "interrupted" in str(exc).lower():
+            return {
+                "error": f"SQL query timed out after {int(_MAX_QUERY_SECONDS)} seconds. Simplify the query or add tighter filters."
+            }
+        return {"error": f"SQLite error: {exc}"}
     except sqlite3.Error as exc:
         return {"error": f"SQLite error: {exc}"}
 
@@ -774,6 +801,7 @@ def create_app() -> Starlette:
     return Starlette(
         routes=[proxy_route, *http_app.routes, *sse_app.routes],
         lifespan=_lifespan,
+        middleware=[Middleware(http_security.ServerSecurityMiddleware)],
     )
 
 

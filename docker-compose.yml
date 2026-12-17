@@ -5,7 +5,7 @@ services:
     container_name: cycling-mcp
     restart: unless-stopped
     ports:
-      - "8050:8050"
+      - "${MCP_BIND_HOST:-0.0.0.0}:8050:8050"
     volumes:
       - ./server:/app/server
       - ${ZWIFT_WORKOUTS_HOST_DIR:-./server/zwift_workouts}:/app/workouts
@@ -15,6 +15,8 @@ services:
       - ZWIFT_WORKOUTS_DIR=/app/workouts
       - WORKOUT_SYNC_TOKEN=${WORKOUT_SYNC_TOKEN:-}
       - MCP_PORT=${MCP_PORT:-8050}
+      - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN:-}
+      - MCP_ALLOWED_HOSTS=${MCP_ALLOWED_HOSTS:-}
       - FTP=${FTP:-250}
       - MAX_HR=${MAX_HR:-185}
       - SYNC_CRON_HOUR=${SYNC_CRON_HOUR:-2}
@@ -25,6 +27,7 @@ services:
       - STRAVA_CLIENT_SECRET=${STRAVA_CLIENT_SECRET:-}
       - STRAVA_REFRESH_TOKEN=${STRAVA_REFRESH_TOKEN:-}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - GEMINI_PROXY_TOKEN=${GEMINI_PROXY_TOKEN:-}
       - GEMINI_OPENAI_BASE_URL=${GEMINI_OPENAI_BASE_URL:-https://generativelanguage.googleapis.com/v1beta/openai}
     networks:
       - coach_net
@@ -36,13 +39,15 @@ services:
     restart: unless-stopped
     volumes:
       - ./server/users/chris:/app/server
-      - ${ZWIFT_WORKOUTS_HOST_DIR:-./server/zwift_workouts}:/app/workouts
+      - ${ZWIFT_WORKOUTS_HOST_DIR:-./server/zwift_workouts}/chris:/app/workouts/chris
     environment:
       - DATA_DIR=/app/server
       - RIDER_NAME=chris
       - ZWIFT_WORKOUTS_DIR=/app/workouts
       - WORKOUT_SYNC_TOKEN=${WORKOUT_SYNC_TOKEN:-}
       - MCP_PORT=8050
+      - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN:-}
+      - MCP_ALLOWED_HOSTS=${MCP_ALLOWED_HOSTS:-}
       - FTP=${CHRIS_FTP:-105}
       - MAX_HR=${CHRIS_MAX_HR:-205}
       - SYNC_CRON_HOUR=${CHRIS_SYNC_CRON_HOUR:-2}
@@ -66,6 +71,8 @@ services:
     environment:
       - DATA_DIR=/app/server
       - MCP_PORT=8050
+      - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN:-}
+      - MCP_ALLOWED_HOSTS=${MCP_ALLOWED_HOSTS:-}
       - MAX_HR=${ALEX_MAX_HR:-202}
       - SYNC_CRON_HOUR=${ALEX_SYNC_CRON_HOUR:-2}
       - SYNC_SOURCE=${ALEX_SYNC_SOURCE:-none}
@@ -92,7 +99,6 @@ services:
       - /dev/net/tun:/dev/net/tun
     cap_add:
       - NET_ADMIN
-      - SYS_MODULE
     networks:
       coach_net: {}
       lan_macvlan:
@@ -111,7 +117,8 @@ services:
     environment:
       - PORT=80
       - WEBUI_NAME=Strava Cycling Coach
-      - WEBUI_SECRET_KEY=${WEBUI_SECRET_KEY:-change-me-to-a-long-random-secret}
+      - WEBUI_SECRET_KEY=${WEBUI_SECRET_KEY:?Set WEBUI_SECRET_KEY in .env to a long random secret}
+      - ENABLE_SIGNUP=${ENABLE_SIGNUP:-false}
       - ENABLE_OPENAI_API=true
       - OPENAI_API_BASE_URL=http://cycling-mcp:8050/gemini/v1
       - OPENAI_API_KEY=${GEMINI_API_KEY}
