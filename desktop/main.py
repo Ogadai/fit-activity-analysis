@@ -203,7 +203,11 @@ def main() -> None:
                 text_select=True,
             )
             window_ref["win"] = win
-            webview.start(gui="edgechromium" if sys.platform == "win32" else None)
+            app_icon = _BUNDLE_ROOT / "desktop" / "static" / "app_icon.ico"
+            webview.start(
+                gui="edgechromium" if sys.platform == "win32" else None,
+                icon=str(app_icon) if app_icon.is_file() else None,
+            )
             server.should_exit = True
             return
         except Exception as exc:

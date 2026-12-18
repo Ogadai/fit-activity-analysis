@@ -11,6 +11,7 @@ from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 SPEC_DIR = Path(SPECPATH).resolve()
 REPO_ROOT = SPEC_DIR.parent
+APP_ICON = SPEC_DIR / "static" / "app_icon.ico"
 
 datas = [
     (str(REPO_ROOT / "analyse-activities.py"), "."),
@@ -99,6 +100,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=str(APP_ICON) if APP_ICON.is_file() else None,
 )
 
 coll = COLLECT(

@@ -164,15 +164,18 @@ input[type="text"], input[type="number"], input[type="password"], select, textar
   width: 42px;
   height: 42px;
   border-radius: 11px;
-  background: linear-gradient(135deg, var(--accent), #f59e0b);
-  color: #fff;
   display: grid;
   place-items: center;
-  font-size: 20px;
-  font-weight: 700;
   flex-shrink: 0;
+  overflow: hidden;
 }
-.brand-icon.small { width: 32px; height: 32px; font-size: 16px; border-radius: 8px; }
+.brand-icon.small { width: 32px; height: 32px; border-radius: 8px; }
+.brand-icon-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
 
 .stepper {
   list-style: none;
