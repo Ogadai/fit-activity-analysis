@@ -609,6 +609,8 @@ input[type="text"], input[type="number"], input[type="password"], select, textar
   display: flex;
   flex-direction: column;
   gap: 16px;
+  user-select: text;
+  -webkit-user-select: text;
 }
 .chat-welcome {
   margin: auto;
@@ -647,12 +649,25 @@ input[type="text"], input[type="number"], input[type="password"], select, textar
   border-radius: 14px;
   max-width: 92%;
   word-wrap: break-word;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+}
+.msg-bubble::selection,
+.msg-bubble *::selection {
+  background: rgba(56, 189, 248, 0.35);
+  color: inherit;
 }
 .msg-row.user .msg-bubble {
   background: var(--accent);
   color: #fff;
   border-bottom-right-radius: 4px;
   white-space: pre-wrap;
+}
+.msg-row.user .msg-bubble::selection,
+.msg-row.user .msg-bubble *::selection {
+  background: rgba(15, 23, 42, 0.45);
+  color: #fff;
 }
 .msg-row.assistant .msg-bubble {
   background: var(--bg-card);
@@ -661,11 +676,95 @@ input[type="text"], input[type="number"], input[type="password"], select, textar
   width: 100%;
 }
 
+.msg-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 5px;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.msg-row:hover .msg-actions,
+.msg-row:focus-within .msg-actions,
+.msg-actions.copied {
+  opacity: 1;
+}
+.msg-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.msg-copy-btn:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+.msg-copy-btn.copied {
+  color: var(--green);
+  border-color: rgba(34, 197, 94, 0.45);
+}
+
+.chat-context-menu {
+  position: fixed;
+  z-index: 10000;
+  min-width: 156px;
+  padding: 5px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.chat-context-menu button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.chat-context-menu button:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.chat-context-menu button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.chat-context-menu .ctx-shortcut {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
 .tool-chips {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
   margin-bottom: 10px;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
 }
 .tool-chip {
   display: inline-flex;

@@ -200,6 +200,7 @@ def main() -> None:
                 height=840,
                 min_size=(960, 640),
                 background_color="#0f172a",
+                text_select=True,
             )
             window_ref["win"] = win
             webview.start(gui="edgechromium" if sys.platform == "win32" else None)

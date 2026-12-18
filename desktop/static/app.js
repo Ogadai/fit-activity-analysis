@@ -956,6 +956,7 @@
 
     const row = document.createElement("div");
     row.className = `msg-row ${role}`;
+    row.dataset.rawText = content || "";
 
     const bubble = document.createElement("div");
     bubble.className = role === "assistant" ? "msg-bubble markdown-body" : "msg-bubble";
@@ -982,10 +983,96 @@
       bubble.textContent = content;
     }
 
+    const actions = document.createElement("div");
+    actions.className = "msg-actions";
+    if (!content) actions.classList.add("hidden");
+
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "msg-copy-btn";
+    copyBtn.textContent = "Copy";
+    copyBtn.title = "Copy message text";
+    copyBtn.addEventListener("click", async () => {
+      const textToCopy = row.dataset.rawText || (bodyDiv ? bodyDiv.innerText : bubble.textContent) || "";
+      if (!textToCopy.trim()) return;
+      await copyToClipboard(textToCopy, "Message copied to clipboard!");
+      copyBtn.textContent = "✓ Copied";
+      copyBtn.classList.add("copied");
+      actions.classList.add("copied");
+      setTimeout(() => {
+        copyBtn.textContent = "Copy";
+        copyBtn.classList.remove("copied");
+        actions.classList.remove("copied");
+      }, 1600);
+    });
+    actions.appendChild(copyBtn);
+
     row.appendChild(bubble);
+    row.appendChild(actions);
     box.appendChild(row);
     box.scrollTop = box.scrollHeight;
-    return { row, bubble, toolsDiv, bodyDiv };
+    return { row, bubble, toolsDiv, bodyDiv, actions };
+  }
+
+  let activeChatContextMenu = null;
+
+  function closeChatContextMenu() {
+    if (activeChatContextMenu) {
+      activeChatContextMenu.remove();
+      activeChatContextMenu = null;
+    }
+  }
+
+  function showChatContextMenu(ev) {
+    const selectionText = window.getSelection ? window.getSelection().toString() : "";
+    const msgRow = ev.target.closest(".msg-row");
+    const msgText = msgRow
+      ? msgRow.dataset.rawText || msgRow.querySelector(".msg-bubble")?.innerText || ""
+      : "";
+
+    if (!selectionText && !msgText.trim()) {
+      closeChatContextMenu();
+      return;
+    }
+
+    ev.preventDefault();
+    closeChatContextMenu();
+
+    const menu = document.createElement("div");
+    menu.className = "chat-context-menu";
+    menu.setAttribute("role", "menu");
+
+    if (selectionText) {
+      const copySelBtn = document.createElement("button");
+      copySelBtn.type = "button";
+      copySelBtn.setAttribute("role", "menuitem");
+      copySelBtn.innerHTML = `<span>Copy</span><span class="ctx-shortcut">Ctrl+C</span>`;
+      copySelBtn.addEventListener("click", async () => {
+        closeChatContextMenu();
+        await copyToClipboard(selectionText, "Selection copied to clipboard!");
+      });
+      menu.appendChild(copySelBtn);
+    }
+
+    if (msgText.trim()) {
+      const copyMsgBtn = document.createElement("button");
+      copyMsgBtn.type = "button";
+      copyMsgBtn.setAttribute("role", "menuitem");
+      copyMsgBtn.innerHTML = `<span>Copy message</span>`;
+      copyMsgBtn.addEventListener("click", async () => {
+        closeChatContextMenu();
+        await copyToClipboard(msgText, "Message copied to clipboard!");
+      });
+      menu.appendChild(copyMsgBtn);
+    }
+
+    document.body.appendChild(menu);
+    const rect = menu.getBoundingClientRect();
+    const x = Math.min(ev.clientX, window.innerWidth - rect.width - 8);
+    const y = Math.min(ev.clientY, window.innerHeight - rect.height - 8);
+    menu.style.left = `${Math.max(8, x)}px`;
+    menu.style.top = `${Math.max(8, y)}px`;
+    activeChatContextMenu = menu;
   }
 
   async function sendChatPrompt(text) {
@@ -1071,7 +1158,9 @@
               box.scrollTop = box.scrollHeight;
             } else if (ev.type === "text_delta") {
               fullText += ev.text || "";
+              assistantUi.row.dataset.rawText = fullText;
               assistantUi.bodyDiv.innerHTML = renderMarkdown(fullText);
+              assistantUi.actions.classList.remove("hidden");
               box.scrollTop = box.scrollHeight;
             } else if (ev.type === "done") {
               if (ev.title) {
@@ -1684,7 +1773,20 @@
     $("#btn-sync-now").addEventListener("click", triggerManualSync);
     $("#btn-rides-sync").addEventListener("click", triggerManualSync);
 
-    // Chat Composer
+    // Chat Composer & Selection Context Menu
+    const chatMessages = $("#chat-messages");
+    chatMessages.addEventListener("contextmenu", showChatContextMenu);
+    chatMessages.addEventListener("scroll", closeChatContextMenu);
+    document.addEventListener("click", (ev) => {
+      if (activeChatContextMenu && !activeChatContextMenu.contains(ev.target)) {
+        closeChatContextMenu();
+      }
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") closeChatContextMenu();
+    });
+    window.addEventListener("blur", closeChatContextMenu);
+
     const chatInput = $("#chat-input");
     chatInput.addEventListener("input", autoSizeComposer);
     chatInput.addEventListener("keydown", (ev) => {
