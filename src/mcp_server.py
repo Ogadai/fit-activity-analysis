@@ -20,7 +20,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
 
-from src import config, db, gemini_proxy, http_security, scheduler, zwift_workout
+from src import config, db, gemini_proxy, http_security, scheduler, wellness_http, zwift_workout
 
 logger = logging.getLogger(__name__)
 
@@ -29,11 +29,18 @@ mcp = FastMCP(
     instructions=(
         "Whenever the user asks for cycling or Zwift training advice, session recommendations, "
         "training plans, or recovery guidance, ALWAYS call get_coaching_brief(days=10) first "
-        "(a single bundled call that returns playbook, readiness/CTL/ATL/TSB/eFTP, recent "
-        "activities with timeline summaries, active training plan, and athlete notes). "
+        "(a single bundled call that returns playbook, readiness/CTL/ATL/TSB/eFTP, daily "
+        "wellness/biometrics when available, recent activities with timeline summaries, active "
+        "training plan, and athlete notes). "
         "Base all target wattages on the rolling effective_ftp and heart rate caps on "
         "effective_max_hr, and respect any active training plan and athlete notes/constraints "
         "(such as available days, injuries, travel, or goals). "
+        "When daily wellness data is present (resting HR, HRV, weight/W/kg, steps, active "
+        "calories, sleep), factor rolling baselines and recovery flags into intensity "
+        "recommendations (e.g., dial back intensity if resting HR is elevated or HRV is "
+        "suppressed vs 30-day baseline, account for high-step days, and use rolling trends "
+        "rather than single-day weight noise); if wellness has_data is false or a specific "
+        "metric is absent, proceed normally without mentioning missing biometrics. "
         "Whenever the user shares schedule constraints, availability changes, injuries, upcoming "
         "events, or preferences for future sessions (e.g. 'I can only work out on Mondays and "
         "Tuesdays at the moment'), call save_athlete_note() (or update_athlete_note() if "
@@ -84,7 +91,7 @@ def daily_coaching_check(
     """
     return f"""You are acting as my personal AI cycling coach.
 
-Before answering my question, you MUST call `get_coaching_brief(days=10)` (a single bundled tool call that loads my personal training playbook, rolling 90-day FTP / 365-day Max HR / CTL / ATL / TSB readiness, last 10 days of rides with timeline summaries, active training plan, and saved athlete notes).
+Before answering my question, you MUST call `get_coaching_brief(days=10)` (a single bundled tool call that loads my personal training playbook, rolling 90-day FTP / 365-day Max HR / CTL / ATL / TSB readiness, daily wellness/biometrics if logged, last 10 days of rides with timeline summaries, active training plan, and saved athlete notes).
 
 Athlete context for today:
 - Question / Goal: {question}
@@ -92,7 +99,7 @@ Athlete context for today:
 - Subjective Feeling / Leg Fatigue: {how_i_feel}
 
 Based on the data returned by those tools, my active training plan, any saved athlete notes, and my playbook findings:
-1. Briefly summarize my current readiness (TSB, recent load, and what training stimulus is currently missing or overloaded).
+1. Briefly summarize my current readiness (TSB, recent load, any wellness/recovery signals like RHR/HRV/steps if available, and what training stimulus is currently missing or overloaded).
 2. Recommend a specific session (e.g., exact Zwift route/workout type, interval structure, or active recovery spin).
 3. Specify exact target wattages and heart rate caps calculated from my current rolling `effective_ftp` and `effective_max_hr`, plus expected TSS.
 """
@@ -256,6 +263,7 @@ def get_coaching_brief(
     """
     clamped_days = max(1, min(int(days), 60))
     readiness = get_current_readiness()
+    wellness = db.compute_wellness_summary(recent_days=clamped_days)
     recent = get_recent_activities(days=clamped_days, include_timeline=include_timeline)
     active_plan = db.get_active_training_plan()
     notes = db.get_athlete_notes(active_only=True, include_expired=False)
@@ -285,6 +293,7 @@ def get_coaching_brief(
         "today_weekday": today.strftime("%A"),
         "upcoming_4w_calendar": upcoming_calendar,
         "readiness": readiness,
+        "wellness": wellness,
         "recent_activities_days": clamped_days,
         "recent_activities_count": recent["count"],
         "recent_activities": [_compact_activity_for_brief(a) for a in recent["activities"]],
@@ -314,7 +323,7 @@ def get_current_readiness() -> dict[str, Any]:
     else:
         status = "High Fatigue / Overreaching Risk"
 
-    return {
+    result: dict[str, Any] = {
         "as_of_date": load["as_of_date"],
         "ctl": load["ctl"],
         "atl": load["atl"],
@@ -331,6 +340,21 @@ def get_current_readiness() -> dict[str, Any]:
         "recent_14d_load": load["history"][-14:],
     }
 
+    wellness = db.compute_wellness_summary(recent_days=7)
+    if wellness.get("has_data"):
+        w_metrics = wellness.get("metrics", {})
+        if "weight_kg" in w_metrics:
+            latest_w = float(w_metrics["weight_kg"]["latest"])
+            result["latest_weight_kg"] = latest_w
+            result["latest_weight_date"] = w_metrics["weight_kg"]["latest_date"]
+            if latest_w > 0 and load["effective_ftp"]:
+                result["ftp_w_per_kg"] = round(float(load["effective_ftp"]) / latest_w, 2)
+        result["wellness_recovery_status"] = wellness.get("recovery_status")
+        if wellness.get("flags"):
+            result["wellness_flags"] = wellness["flags"]
+
+    return result
+
 
 @mcp.resource("coach://status-summary")
 def status_summary_resource() -> str:
@@ -345,17 +369,85 @@ def status_summary_resource() -> str:
     else:
         peak_line = "No 5m/20m power peaks recorded in the last 90 days (using fallback/carry-forward)"
 
-    return (
-        f"# Cycling Readiness Summary ({r['as_of_date']})\n\n"
-        f"- **Readiness Status:** {r['readiness_status']}\n"
-        f"- **Fitness (CTL, 42d):** {r['ctl']}\n"
-        f"- **Fatigue (ATL, 7d):** {r['atl']}\n"
-        f"- **Form (TSB):** {r['tsb']}\n"
-        f"- **Effective FTP (90d rolling):** {r['effective_ftp']} W\n"
-        f"- **90d Peak Power Source:** {peak_line}\n"
-        f"- **Effective Max HR (365d rolling):** {r['effective_max_hr']} bpm\n"
-        f"- **Total Activities Indexed:** {r['total_activities']}\n"
+    lines = [
+        f"# Cycling Readiness Summary ({r['as_of_date']})",
+        "",
+        f"- **Readiness Status:** {r['readiness_status']}",
+        f"- **Fitness (CTL, 42d):** {r['ctl']}",
+        f"- **Fatigue (ATL, 7d):** {r['atl']}",
+        f"- **Form (TSB):** {r['tsb']}",
+        f"- **Effective FTP (90d rolling):** {r['effective_ftp']} W",
+    ]
+    if r.get("latest_weight_kg") is not None:
+        wkg_part = f" ({r['ftp_w_per_kg']} W/kg)" if r.get("ftp_w_per_kg") is not None else ""
+        lines.append(
+            f"- **Weight / W/kg:** {r['latest_weight_kg']} kg{wkg_part} (as of {r.get('latest_weight_date')})"
+        )
+    if r.get("wellness_recovery_status"):
+        flags_str = f" — {'; '.join(r['wellness_flags'])}" if r.get("wellness_flags") else ""
+        lines.append(f"- **Biometric Recovery:** {r['wellness_recovery_status']}{flags_str}")
+    lines.extend(
+        [
+            f"- **90d Peak Power Source:** {peak_line}",
+            f"- **Effective Max HR (365d rolling):** {r['effective_max_hr']} bpm",
+            f"- **Total Activities Indexed:** {r['total_activities']}",
+        ]
     )
+    return "\n".join(lines) + "\n"
+
+
+@mcp.tool()
+def get_wellness_history(days: int = 30) -> dict[str, Any]:
+    """
+    Return daily wellness/biometric history (resting HR, HRV, weight, body fat, steps,
+    active calories, sleep) along with 7-day/30-day rolling baselines and recovery flags.
+    """
+    clamped_days = max(1, min(int(days), 365))
+    summary = db.compute_wellness_summary(recent_days=min(clamped_days, 60))
+    records = db.get_daily_wellness(days=clamped_days, compact=True)
+    return {
+        "days": clamped_days,
+        "count": len(records),
+        "summary": summary,
+        "records": records,
+    }
+
+
+@mcp.tool()
+def log_wellness(
+    wellness_date: str | None = None,
+    resting_hr: float | None = None,
+    hrv_rmssd: float | None = None,
+    weight_kg: float | None = None,
+    body_fat_pct: float | None = None,
+    steps: int | None = None,
+    active_calories: int | None = None,
+    sleep_hours: float | None = None,
+    sleep_score: int | None = None,
+    notes: str | None = None,
+) -> dict[str, Any]:
+    """
+    Manually log or update daily wellness/biometric readings for a date (YYYY-MM-DD, defaults to today).
+    All metric fields are optional; omitted fields preserve any existing values for that date.
+    """
+    try:
+        return db.upsert_daily_wellness(
+            {
+                "wellness_date": wellness_date,
+                "resting_hr": resting_hr,
+                "hrv_rmssd": hrv_rmssd,
+                "weight_kg": weight_kg,
+                "body_fat_pct": body_fat_pct,
+                "steps": steps,
+                "active_calories": active_calories,
+                "sleep_hours": sleep_hours,
+                "sleep_score": sleep_score,
+                "notes": notes,
+                "source": "manual",
+            }
+        )
+    except ValueError as exc:
+        return {"saved": False, "error": str(exc)}
 
 
 @mcp.tool()
@@ -829,8 +921,13 @@ def create_app() -> Starlette:
         Route("/workouts/{rider}", _http_list_workouts, methods=["GET"]),
         Route("/workouts/{rider}/{filename}", _http_download_workout, methods=["GET"]),
     ]
+    wellness_routes = [
+        Route("/wellness", wellness_http.http_ingest_wellness, methods=["POST"]),
+        Route("/wellness", wellness_http.http_get_wellness, methods=["GET"]),
+        Route("/wellness/{rider}", wellness_http.http_wellness_for_rider, methods=["GET", "POST"]),
+    ]
     return Starlette(
-        routes=[proxy_route, *workout_routes, *http_app.routes, *sse_app.routes],
+        routes=[proxy_route, *workout_routes, *wellness_routes, *http_app.routes, *sse_app.routes],
         lifespan=_lifespan,
         middleware=[Middleware(http_security.ServerSecurityMiddleware)],
     )

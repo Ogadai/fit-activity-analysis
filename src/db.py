@@ -260,6 +260,24 @@ def init_db(db_path: Path | None = None) -> None:
     );
     CREATE INDEX IF NOT EXISTS idx_workout_logs_date
         ON workout_logs (workout_date DESC, id DESC);
+
+    CREATE TABLE IF NOT EXISTS daily_wellness (
+        wellness_date TEXT PRIMARY KEY,
+        resting_hr REAL,
+        hrv_rmssd REAL,
+        weight_kg REAL,
+        body_fat_pct REAL,
+        steps INTEGER,
+        active_calories INTEGER,
+        sleep_hours REAL,
+        sleep_score INTEGER,
+        source TEXT,
+        notes TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_daily_wellness_date
+        ON daily_wellness (wellness_date DESC);
     """
     with contextlib.closing(get_connection(db_path)) as conn:
         conn.executescript(ddl)
@@ -1786,4 +1804,438 @@ def compute_fitness_readiness(
         "last_7d_summary": _summarize_window(7),
         "last_28d_summary": _summarize_window(28),
         "history": history,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Daily Wellness / Biometrics (Fitbit / Home Assistant / Manual)
+# ---------------------------------------------------------------------------
+
+_HA_EMPTY_STATES = frozenset(
+    {"", "none", "null", "nan", "unknown", "unavailable", "n/a", "na", "-"}
+)
+
+_WELLNESS_METRIC_SPECS: dict[str, tuple[str, float, float, int]] = {
+    # field_name: (kind, min_val, max_val, decimals)
+    "resting_hr": ("float", 25.0, 140.0, 1),
+    "hrv_rmssd": ("float", 5.0, 300.0, 1),
+    "weight_kg": ("float", 25.0, 250.0, 2),
+    "body_fat_pct": ("float", 3.0, 70.0, 1),
+    "steps": ("int", 0.0, 200_000.0, 0),
+    "active_calories": ("int", 0.0, 20_000.0, 0),
+    "sleep_hours": ("float", 0.5, 24.0, 2),
+    "sleep_score": ("int", 1.0, 100.0, 0),
+}
+
+_LBS_TO_KG = 0.45359237
+
+
+def _clean_wellness_number(
+    val: Any,
+    kind: str,
+    min_val: float,
+    max_val: float,
+    decimals: int,
+) -> float | int | None:
+    """Parse a wellness metric value, ignoring Home Assistant empty/unknown states and out-of-range glitches."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, str):
+        cleaned = val.strip().replace(",", "")
+        if cleaned.lower() in _HA_EMPTY_STATES:
+            return None
+        val = cleaned
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(num) or math.isinf(num):
+        return None
+    if num < min_val or num > max_val:
+        return None
+    if kind == "int":
+        return int(round(num))
+    return round(num, decimals)
+
+
+def _clean_wellness_text(val: Any) -> str | None:
+    """Normalize optional wellness text fields (notes/source), ignoring HA empty states."""
+    if val is None or isinstance(val, bool):
+        return None
+    cleaned = str(val).strip()
+    if cleaned.lower() in _HA_EMPTY_STATES:
+        return None
+    return cleaned
+
+
+def _compact_wellness_row(row: dict[str, Any], include_timestamps: bool = False) -> dict[str, Any]:
+    """Strip None fields (and optionally timestamps) from a wellness row for token efficiency."""
+    out: dict[str, Any] = {"date": row["wellness_date"]}
+    for field in (
+        "resting_hr",
+        "hrv_rmssd",
+        "weight_kg",
+        "body_fat_pct",
+        "steps",
+        "active_calories",
+        "sleep_hours",
+        "sleep_score",
+        "source",
+        "notes",
+    ):
+        val = row.get(field)
+        if val is not None:
+            out[field] = val
+    if include_timestamps:
+        if row.get("created_at"):
+            out["created_at"] = row["created_at"]
+        if row.get("updated_at"):
+            out["updated_at"] = row["updated_at"]
+    return out
+
+
+def upsert_daily_wellness(
+    record: dict[str, Any],
+    db_path: Path | None = None,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """
+    Insert or partial-merge a single day's wellness/biometric record into daily_wellness.
+
+    - Accepts `wellness_date` or `date` (YYYY-MM-DD); defaults to today if omitted.
+    - Accepts `weight_kg` (or converts `weight_lbs` if `weight_kg` is absent).
+    - Automatically ignores None, '', 'unknown', 'unavailable', and out-of-range sensor glitches.
+    - When `overwrite=False` (default), preserves existing non-null fields for that date so
+      morning and evening Home Assistant pushes merge cleanly.
+    """
+    raw_date = record.get("wellness_date") or record.get("date")
+    if isinstance(raw_date, str) and raw_date.strip().lower() in _HA_EMPTY_STATES:
+        raw_date = None
+    wellness_date = (
+        _validate_iso_date(str(raw_date), "wellness_date")
+        if raw_date is not None
+        else date.today().isoformat()
+    )
+    assert wellness_date is not None
+
+    cleaned: dict[str, Any] = {}
+    for field, (kind, min_v, max_v, dec) in _WELLNESS_METRIC_SPECS.items():
+        cleaned[field] = _clean_wellness_number(record.get(field), kind, min_v, max_v, dec)
+
+    # Support optional weight_lbs alias if weight_kg was not provided
+    if cleaned["weight_kg"] is None and "weight_lbs" in record:
+        lbs = _clean_wellness_number(record.get("weight_lbs"), "float", 55.0, 550.0, 2)
+        if lbs is not None:
+            cleaned["weight_kg"] = round(float(lbs) * _LBS_TO_KG, 2)
+
+    # Support common aliases (e.g. hrv -> hrv_rmssd, rhr -> resting_hr)
+    if cleaned["resting_hr"] is None and "rhr" in record:
+        cleaned["resting_hr"] = _clean_wellness_number(record.get("rhr"), "float", 25.0, 140.0, 1)
+    if cleaned["hrv_rmssd"] is None and "hrv" in record:
+        cleaned["hrv_rmssd"] = _clean_wellness_number(record.get("hrv"), "float", 5.0, 300.0, 1)
+
+    source = _clean_wellness_text(record.get("source"))
+    notes = _clean_wellness_text(record.get("notes"))
+
+    has_any_metric = any(v is not None for v in cleaned.values()) or notes is not None
+    if not has_any_metric and not overwrite:
+        return {
+            "saved": False,
+            "skipped": True,
+            "wellness_date": wellness_date,
+            "reason": "No valid wellness metrics in payload (all values null/unknown/unavailable).",
+        }
+
+    now = _utc_now_iso()
+    init_db(db_path)
+
+    if overwrite:
+        conflict_clause = """
+            resting_hr = excluded.resting_hr,
+            hrv_rmssd = excluded.hrv_rmssd,
+            weight_kg = excluded.weight_kg,
+            body_fat_pct = excluded.body_fat_pct,
+            steps = excluded.steps,
+            active_calories = excluded.active_calories,
+            sleep_hours = excluded.sleep_hours,
+            sleep_score = excluded.sleep_score,
+            source = COALESCE(excluded.source, daily_wellness.source),
+            notes = excluded.notes,
+            updated_at = excluded.updated_at
+        """
+    else:
+        conflict_clause = """
+            resting_hr = COALESCE(excluded.resting_hr, daily_wellness.resting_hr),
+            hrv_rmssd = COALESCE(excluded.hrv_rmssd, daily_wellness.hrv_rmssd),
+            weight_kg = COALESCE(excluded.weight_kg, daily_wellness.weight_kg),
+            body_fat_pct = COALESCE(excluded.body_fat_pct, daily_wellness.body_fat_pct),
+            steps = COALESCE(excluded.steps, daily_wellness.steps),
+            active_calories = COALESCE(excluded.active_calories, daily_wellness.active_calories),
+            sleep_hours = COALESCE(excluded.sleep_hours, daily_wellness.sleep_hours),
+            sleep_score = COALESCE(excluded.sleep_score, daily_wellness.sleep_score),
+            source = COALESCE(excluded.source, daily_wellness.source),
+            notes = COALESCE(excluded.notes, daily_wellness.notes),
+            updated_at = excluded.updated_at
+        """
+
+    sql = f"""
+    INSERT INTO daily_wellness (
+        wellness_date, resting_hr, hrv_rmssd, weight_kg, body_fat_pct,
+        steps, active_calories, sleep_hours, sleep_score, source, notes,
+        created_at, updated_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(wellness_date) DO UPDATE SET
+        {conflict_clause}
+    """
+    params = (
+        wellness_date,
+        cleaned["resting_hr"],
+        cleaned["hrv_rmssd"],
+        cleaned["weight_kg"],
+        cleaned["body_fat_pct"],
+        cleaned["steps"],
+        cleaned["active_calories"],
+        cleaned["sleep_hours"],
+        cleaned["sleep_score"],
+        source,
+        notes,
+        now,
+        now,
+    )
+
+    with contextlib.closing(get_connection(db_path)) as conn:
+        conn.execute(sql, params)
+        conn.commit()
+        row = conn.execute(
+            "SELECT * FROM daily_wellness WHERE wellness_date = ?",
+            (wellness_date,),
+        ).fetchone()
+
+    return {
+        "saved": True,
+        "skipped": False,
+        "wellness_date": wellness_date,
+        "record": _compact_wellness_row(dict(row), include_timestamps=True),
+    }
+
+
+def get_daily_wellness(
+    days: int = 30,
+    as_of_date: str | None = None,
+    compact: bool = True,
+    db_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return daily wellness rows within the last `days` up to `as_of_date`, newest first."""
+    init_db(db_path)
+    clamped_days = max(1, min(int(days), 365))
+    end_dt = date.fromisoformat(as_of_date) if as_of_date else date.today()
+    start_iso = (end_dt - timedelta(days=clamped_days - 1)).isoformat()
+    end_iso = end_dt.isoformat()
+
+    with contextlib.closing(get_connection(db_path)) as conn:
+        rows = conn.execute(
+            """
+            SELECT *
+            FROM daily_wellness
+            WHERE wellness_date >= ? AND wellness_date <= ?
+            ORDER BY wellness_date DESC
+            """,
+            (start_iso, end_iso),
+        ).fetchall()
+
+    if compact:
+        return [_compact_wellness_row(dict(r)) for r in rows]
+    return [dict(r) for r in rows]
+
+
+def compute_wellness_summary(
+    db_path: Path | None = None,
+    as_of_date: str | None = None,
+    recent_days: int = 10,
+) -> dict[str, Any]:
+    """
+    Compute rolling 7d/30d wellness baselines, deltas, recovery flags, and compact recent rows.
+    Returns `{"has_data": False}` cleanly when no wellness data has been recorded.
+    """
+    init_db(db_path)
+    end_dt = date.fromisoformat(as_of_date) if as_of_date else date.today()
+    end_iso = end_dt.isoformat()
+    start_30_iso = (end_dt - timedelta(days=29)).isoformat()
+    start_7_iso = (end_dt - timedelta(days=6)).isoformat()
+    clamped_recent = max(1, min(int(recent_days), 60))
+    start_recent_iso = (end_dt - timedelta(days=clamped_recent - 1)).isoformat()
+
+    with contextlib.closing(get_connection(db_path)) as conn:
+        total_rows = conn.execute("SELECT COUNT(*) FROM daily_wellness").fetchone()[0]
+        if total_rows == 0:
+            return {"has_data": False}
+
+        rows_30d = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT *
+                FROM daily_wellness
+                WHERE wellness_date >= ? AND wellness_date <= ?
+                ORDER BY wellness_date DESC
+                """,
+                (start_30_iso, end_iso),
+            ).fetchall()
+        ]
+
+        # Also fetch latest known weight even if older than 30 days (useful for W/kg)
+        latest_weight_row = conn.execute(
+            """
+            SELECT wellness_date, weight_kg
+            FROM daily_wellness
+            WHERE weight_kg IS NOT NULL AND wellness_date <= ?
+            ORDER BY wellness_date DESC
+            LIMIT 1
+            """,
+            (end_iso,),
+        ).fetchone()
+
+    def _metric_stats(field: str, decimals: int = 1) -> dict[str, Any] | None:
+        pts_30 = [
+            (r["wellness_date"], float(r[field]))
+            for r in rows_30d
+            if r.get(field) is not None
+        ]
+        if not pts_30:
+            return None
+        latest_d_str, latest_val = pts_30[0]
+        age_days = (end_dt - date.fromisoformat(latest_d_str)).days
+        vals_30 = [v for _, v in pts_30]
+        vals_7 = [v for d_str, v in pts_30 if d_str >= start_7_iso]
+
+        def _fmt(v: float) -> float | int:
+            return int(round(v)) if decimals == 0 else round(v, decimals)
+
+        stat: dict[str, Any] = {
+            "latest": _fmt(latest_val),
+            "latest_date": latest_d_str,
+            "age_days": age_days,
+        }
+        if vals_7:
+            stat["avg_7d"] = _fmt(sum(vals_7) / len(vals_7))
+        if len(vals_30) >= 2:
+            stat["avg_30d"] = _fmt(sum(vals_30) / len(vals_30))
+            stat["samples_30d"] = len(vals_30)
+        return stat
+
+    metrics: dict[str, dict[str, Any]] = {}
+    for field, dec in (
+        ("resting_hr", 1),
+        ("hrv_rmssd", 1),
+        ("weight_kg", 2),
+        ("body_fat_pct", 1),
+        ("steps", 0),
+        ("active_calories", 0),
+        ("sleep_hours", 2),
+        ("sleep_score", 0),
+    ):
+        stat = _metric_stats(field, decimals=dec)
+        if stat is not None:
+            metrics[field] = stat
+
+    # Fallback latest weight if older than 30d
+    if "weight_kg" not in metrics and latest_weight_row is not None:
+        w_date = str(latest_weight_row["wellness_date"])
+        metrics["weight_kg"] = {
+            "latest": round(float(latest_weight_row["weight_kg"]), 2),
+            "latest_date": w_date,
+            "age_days": (end_dt - date.fromisoformat(w_date)).days,
+        }
+
+    if not metrics:
+        return {"has_data": False, "total_days_logged": total_rows}
+
+    # Compute deltas & recovery flags
+    flags: list[str] = []
+    strain_detected = False
+    has_recent_autonomic = False
+
+    if "resting_hr" in metrics:
+        rhr = metrics["resting_hr"]
+        if rhr.get("samples_30d", 0) >= 3 and "avg_30d" in rhr:
+            delta_bpm = round(float(rhr["latest"]) - float(rhr["avg_30d"]), 1)
+            rhr["delta_vs_30d_bpm"] = delta_bpm
+            if rhr["age_days"] <= 2:
+                has_recent_autonomic = True
+                if delta_bpm >= 3.0:
+                    strain_detected = True
+                    flags.append(
+                        f"Elevated resting HR ({rhr['latest']} bpm, +{delta_bpm} bpm vs 30d avg {rhr['avg_30d']})"
+                    )
+        elif rhr["age_days"] <= 2:
+            has_recent_autonomic = True
+
+    if "hrv_rmssd" in metrics:
+        hrv = metrics["hrv_rmssd"]
+        if hrv.get("samples_30d", 0) >= 3 and hrv.get("avg_30d"):
+            delta_pct = round(
+                (float(hrv["latest"]) - float(hrv["avg_30d"])) / float(hrv["avg_30d"]) * 100.0,
+                1,
+            )
+            hrv["delta_vs_30d_pct"] = delta_pct
+            if hrv["age_days"] <= 2:
+                has_recent_autonomic = True
+                if delta_pct <= -15.0:
+                    strain_detected = True
+                    flags.append(
+                        f"Suppressed HRV ({hrv['latest']} ms, {delta_pct}% vs 30d avg {hrv['avg_30d']} ms)"
+                    )
+                elif delta_pct >= 12.0 and not strain_detected:
+                    flags.append(
+                        f"Strong HRV recovery ({hrv['latest']} ms, +{delta_pct}% vs 30d avg {hrv['avg_30d']} ms)"
+                    )
+        elif hrv["age_days"] <= 2:
+            has_recent_autonomic = True
+
+    if "weight_kg" in metrics:
+        w_pts = [
+            (r["wellness_date"], float(r["weight_kg"]))
+            for r in rows_30d
+            if r.get("weight_kg") is not None
+        ]
+        if len(w_pts) >= 2:
+            newest_d = date.fromisoformat(w_pts[0][0])
+            oldest_d = date.fromisoformat(w_pts[-1][0])
+            if (newest_d - oldest_d).days >= 7:
+                metrics["weight_kg"]["change_30d_kg"] = round(w_pts[0][1] - w_pts[-1][1], 2)
+
+    if "steps" in metrics:
+        st = metrics["steps"]
+        if st["age_days"] <= 1 and int(st["latest"]) >= 12_000:
+            flags.append(
+                f"High daily step count ({int(st['latest']):,} steps on {st['latest_date']}) — factor in off-bike leg fatigue"
+            )
+
+    if "sleep_hours" in metrics:
+        sl = metrics["sleep_hours"]
+        if sl["age_days"] <= 1 and float(sl["latest"]) < 6.0:
+            flags.append(f"Short sleep ({sl['latest']} hrs on {sl['latest_date']})")
+
+    if strain_detected:
+        recovery_status = "Caution — Recovery Strain Detected"
+    elif has_recent_autonomic:
+        recovery_status = "Normal / Recovered"
+    else:
+        recovery_status = "No Recent Autonomic Data"
+
+    recent_daily = [
+        _compact_wellness_row(r)
+        for r in rows_30d
+        if r["wellness_date"] >= start_recent_iso
+    ]
+
+    return {
+        "has_data": True,
+        "as_of_date": end_iso,
+        "recovery_status": recovery_status,
+        "flags": flags,
+        "metrics": metrics,
+        "recent_daily": recent_daily,
+        "total_days_logged": total_rows,
     }

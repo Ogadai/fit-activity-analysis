@@ -14,6 +14,8 @@ services:
       - RIDER_NAME=${RIDER_NAME:-andy}
       - ZWIFT_WORKOUTS_DIR=/app/workouts
       - WORKOUT_SYNC_TOKEN=${WORKOUT_SYNC_TOKEN:-}
+      - WELLNESS_API_TOKEN=${WELLNESS_API_TOKEN:-}
+      - WELLNESS_PROXY_TARGETS=${WELLNESS_PROXY_TARGETS:-chris=http://cycling-mcp-chris:8050,alex=http://fitness-mcp-alex:8050}
       - MCP_PORT=${MCP_PORT:-8050}
       - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN:-}
       - MCP_ALLOWED_HOSTS=${MCP_ALLOWED_HOSTS:-}
@@ -45,6 +47,7 @@ services:
       - RIDER_NAME=chris
       - ZWIFT_WORKOUTS_DIR=/app/workouts
       - WORKOUT_SYNC_TOKEN=${WORKOUT_SYNC_TOKEN:-}
+      - WELLNESS_API_TOKEN=${WELLNESS_API_TOKEN:-}
       - MCP_PORT=8050
       - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN:-}
       - MCP_ALLOWED_HOSTS=${MCP_ALLOWED_HOSTS:-}
@@ -70,6 +73,9 @@ services:
       - ./server/users/alex:/app/server
     environment:
       - DATA_DIR=/app/server
+      - RIDER_NAME=alex
+      - WORKOUT_SYNC_TOKEN=${WORKOUT_SYNC_TOKEN:-}
+      - WELLNESS_API_TOKEN=${WELLNESS_API_TOKEN:-}
       - MCP_PORT=8050
       - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN:-}
       - MCP_ALLOWED_HOSTS=${MCP_ALLOWED_HOSTS:-}

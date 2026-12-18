@@ -22,7 +22,7 @@ from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.routing import Route
 
-from src import config, db, gemini_proxy, http_security, scheduler
+from src import config, db, gemini_proxy, http_security, scheduler, wellness_http
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +47,9 @@ mcp = FastMCP(
         "chats. "
         "Whenever you create or revise a training plan, call save_training_plan() (or "
         "update_training_plan()) to store it in the database. "
+        "If daily wellness/biometric data is present in get_current_readiness() (e.g. resting HR, "
+        "HRV, weight, steps, sleep), factor rolling baselines and recovery flags into intensity "
+        "recommendations; if no wellness data is logged, proceed normally without mentioning it. "
         "If device tracking is connected and the user asks how a synced session progressed, "
         "check `timeline_summary` from get_recent_workouts() or call get_activity_timeline()."
     ),
@@ -202,7 +205,7 @@ def get_current_readiness() -> dict[str, Any]:
     else:
         status = "High Fatigue / Prioritize Recovery"
 
-    return {
+    result: dict[str, Any] = {
         "as_of_date": load["as_of_date"],
         "ctl": load["ctl"],
         "atl": load["atl"],
@@ -217,6 +220,12 @@ def get_current_readiness() -> dict[str, Any]:
         "recent_14d_load": load["history"][-14:],
     }
 
+    wellness = db.compute_wellness_summary(recent_days=10)
+    if wellness.get("has_data"):
+        result["wellness"] = wellness
+
+    return result
+
 
 @mcp.resource("coach://status-summary")
 def status_summary_resource() -> str:
@@ -229,19 +238,86 @@ def status_summary_resource() -> str:
     ]
     mix_line = ", ".join(mix_parts) if mix_parts else "No sessions logged in the last 7 days"
 
-    return (
-        f"# Fitness Readiness Summary ({r['as_of_date']})\n\n"
-        f"- **Readiness Status:** {r['readiness_status']}\n"
-        f"- **Fitness Load (CTL, 42d):** {r['ctl']}\n"
-        f"- **Fatigue Load (ATL, 7d):** {r['atl']}\n"
-        f"- **Form (TSB):** {r['tsb']}\n"
-        f"- **Effective Max HR (365d rolling):** {r['effective_max_hr']} bpm\n"
-        f"- **Last 7 Days:** {w7['session_count']} sessions, {w7['total_minutes']} min, "
-        f"load {w7['total_load']} (avg RPE: {w7['avg_rpe'] or 'n/a'})\n"
-        f"- **7d Mix:** {mix_line}\n"
-        f"- **Total Sessions Indexed:** {r['total_logged_workouts']} manual logs, "
-        f"{r['total_synced_activities']} synced device activities\n"
+    lines = [
+        f"# Fitness Readiness Summary ({r['as_of_date']})",
+        "",
+        f"- **Readiness Status:** {r['readiness_status']}",
+        f"- **Fitness Load (CTL, 42d):** {r['ctl']}",
+        f"- **Fatigue Load (ATL, 7d):** {r['atl']}",
+        f"- **Form (TSB):** {r['tsb']}",
+        f"- **Effective Max HR (365d rolling):** {r['effective_max_hr']} bpm",
+    ]
+    wellness = r.get("wellness")
+    if isinstance(wellness, dict) and wellness.get("has_data"):
+        flags = wellness.get("flags") or []
+        flags_str = f" — {'; '.join(flags)}" if flags else ""
+        lines.append(
+            f"- **Biometric Recovery:** {wellness.get('recovery_status')}{flags_str}"
+        )
+    lines.extend(
+        [
+            f"- **Last 7 Days:** {w7['session_count']} sessions, {w7['total_minutes']} min, "
+            f"load {w7['total_load']} (avg RPE: {w7['avg_rpe'] or 'n/a'})",
+            f"- **7d Mix:** {mix_line}",
+            f"- **Total Sessions Indexed:** {r['total_logged_workouts']} manual logs, "
+            f"{r['total_synced_activities']} synced device activities",
+        ]
     )
+    return "\n".join(lines) + "\n"
+
+
+@mcp.tool()
+def get_wellness_history(days: int = 30) -> dict[str, Any]:
+    """
+    Return daily wellness/biometric history (resting HR, HRV, weight, body fat, steps,
+    active calories, sleep) along with 7-day/30-day rolling baselines and recovery flags.
+    """
+    clamped_days = max(1, min(int(days), 365))
+    summary = db.compute_wellness_summary(recent_days=min(clamped_days, 60))
+    records = db.get_daily_wellness(days=clamped_days, compact=True)
+    return {
+        "days": clamped_days,
+        "count": len(records),
+        "summary": summary,
+        "records": records,
+    }
+
+
+@mcp.tool()
+def log_wellness(
+    wellness_date: str | None = None,
+    resting_hr: float | None = None,
+    hrv_rmssd: float | None = None,
+    weight_kg: float | None = None,
+    body_fat_pct: float | None = None,
+    steps: int | None = None,
+    active_calories: int | None = None,
+    sleep_hours: float | None = None,
+    sleep_score: int | None = None,
+    notes: str | None = None,
+) -> dict[str, Any]:
+    """
+    Manually log or update daily wellness/biometric readings for a date (YYYY-MM-DD, defaults to today).
+    All metric fields are optional; omitted fields preserve any existing values for that date.
+    """
+    try:
+        return db.upsert_daily_wellness(
+            {
+                "wellness_date": wellness_date,
+                "resting_hr": resting_hr,
+                "hrv_rmssd": hrv_rmssd,
+                "weight_kg": weight_kg,
+                "body_fat_pct": body_fat_pct,
+                "steps": steps,
+                "active_calories": active_calories,
+                "sleep_hours": sleep_hours,
+                "sleep_score": sleep_score,
+                "notes": notes,
+                "source": "manual",
+            }
+        )
+    except ValueError as exc:
+        return {"saved": False, "error": str(exc)}
 
 
 @mcp.tool()
@@ -798,8 +874,13 @@ def create_app() -> Starlette:
         gemini_proxy.gemini_proxy_endpoint,
         methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
     )
+    wellness_routes = [
+        Route("/wellness", wellness_http.http_ingest_wellness, methods=["POST"]),
+        Route("/wellness", wellness_http.http_get_wellness, methods=["GET"]),
+        Route("/wellness/{rider}", wellness_http.http_wellness_for_rider, methods=["GET", "POST"]),
+    ]
     return Starlette(
-        routes=[proxy_route, *http_app.routes, *sse_app.routes],
+        routes=[proxy_route, *wellness_routes, *http_app.routes, *sse_app.routes],
         lifespan=_lifespan,
         middleware=[Middleware(http_security.ServerSecurityMiddleware)],
     )

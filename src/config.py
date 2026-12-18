@@ -28,6 +28,12 @@ ZWIFT_WORKOUTS_DIR: Path = Path(
 )
 WORKOUT_SYNC_TOKEN: str = os.getenv("WORKOUT_SYNC_TOKEN", "").strip()
 
+# Daily wellness / Fitbit ingestion settings (Home Assistant -> /wellness[/<rider>])
+WELLNESS_API_TOKEN: str = os.getenv("WELLNESS_API_TOKEN", "").strip()
+# Optional comma-separated rider=base_url map for single-port internal proxying, e.g.:
+# chris=http://cycling-mcp-chris:8050,alex=http://fitness-mcp-alex:8050
+WELLNESS_PROXY_TARGETS: str = os.getenv("WELLNESS_PROXY_TARGETS", "").strip()
+
 # MCP server & scheduler settings
 MCP_HOST: str = os.getenv("MCP_HOST", "0.0.0.0")
 MCP_PORT: int = int(os.getenv("MCP_PORT", "8050"))
