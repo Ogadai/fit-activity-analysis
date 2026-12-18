@@ -117,21 +117,55 @@ def _resolve_provider_runtime(
     }
 
 
+_LIVE_MODELS_CACHE: dict[str, tuple[float, list[str]]] = {}
+_LIVE_MODELS_TTL_SEC = 600.0
+
+
+def _get_cached_live_model_ids(provider: str, api_key: str, base_url: str) -> list[str]:
+    """Fetch and cache live chat-capable model IDs for a provider (10-min TTL)."""
+    cache_key = f"{provider}:{base_url}:{api_key[:8]}"
+    now = time.monotonic()
+    cached = _LIVE_MODELS_CACHE.get(cache_key)
+    if cached and (now - cached[0]) < _LIVE_MODELS_TTL_SEC:
+        return list(cached[1])
+    live = fetch_live_provider_models(provider, api_key, base_url)
+    ids = [m["id"] for m in live if m.get("id")]
+    if ids:
+        _LIVE_MODELS_CACHE[cache_key] = (now, ids)
+    return ids
+
+
 def _build_fallback_targets(primary: dict[str, str], cfg: dict[str, Any]) -> list[dict[str, str]]:
     """Build ordered list of fallback ``(provider, model)`` targets when primary is throttled/busy."""
     targets: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = {(primary["provider"], primary["model"])}
     p = primary["provider"]
     m = primary["model"]
 
+    def _add(target: dict[str, str]) -> None:
+        key = (target["provider"], target["model"])
+        if key not in seen:
+            seen.add(key)
+            targets.append(target)
+
     # Within-provider fallbacks (each Groq model has its own independent 8,000 TPM bucket!)
     if p == "gemini" and m != "gemini-3.5-flash-lite":
-        targets.append({**primary, "model": "gemini-3.5-flash-lite"})
+        _add({**primary, "model": "gemini-3.5-flash-lite"})
     elif p == "groq":
-        for alt_model in ("qwen/qwen3.8-27b", "openai/gpt-oss-20b", "openai/gpt-oss-120b"):
-            if alt_model != m:
-                targets.append({**primary, "model": alt_model})
+        # Prefer actual live models on the user's Groq account so we never bounce off a 404 model
+        live_ids = _get_cached_live_model_ids("groq", primary["api_key"], primary["base_url"])
+        preferred = ["openai/gpt-oss-20b", "qwen/qwen3.8-27b", "openai/gpt-oss-120b"]
+        if live_ids:
+            live_set = set(live_ids)
+            ordered = [mid for mid in preferred if mid in live_set] + [
+                mid for mid in live_ids if mid not in preferred
+            ]
+        else:
+            ordered = preferred
+        for alt_model in ordered[:4]:
+            _add({**primary, "model": alt_model})
     elif p == "openrouter" and m != "openrouter/free":
-        targets.append({**primary, "model": "openrouter/free"})
+        _add({**primary, "model": "openrouter/free"})
 
     # Cross-provider fallbacks if the user saved another provider's key
     for backup_prov, backup_model in (
@@ -144,7 +178,7 @@ def _build_fallback_targets(primary: dict[str, str], cfg: dict[str, Any]) -> lis
         info = desktop_settings.PROVIDER_MAP[backup_prov]
         bkey = str(cfg.get(info["key_field"]) or "").strip()
         if bkey:
-            targets.append(
+            _add(
                 {
                     "provider": backup_prov,
                     "model": backup_model,
@@ -831,15 +865,51 @@ def _run_openai_streaming_round(
     yield ("round_done", {"function_calls": function_calls, "text": "".join(text_parts)})
 
 
+def _synthesize_saved_action_fallback(saved_artifacts: list[dict[str, Any]]) -> str | None:
+    """
+    If a mutating tool (like save_training_plan or save_zwift_workout) ALREADY succeeded on Round 1
+    and every model is rate-limited on Round 2, present the saved result cleanly instead of an error.
+    """
+    if not saved_artifacts:
+        return None
+    parts: list[str] = []
+    for item in saved_artifacts:
+        kind = item.get("kind")
+        if kind == "training_plan":
+            title = item.get("title") or "Training Plan"
+            content = item.get("plan_content") or ""
+            parts.append(
+                f"I've created and saved your training plan (**{title}**) — you can view it anytime in the **Training Plan** tab.\n\n{content}"
+            )
+        elif kind == "zwift_workout":
+            fname = item.get("filename") or "workout.zwo"
+            synced = item.get("synced_to_zwift")
+            extra = " and copied straight into your **Zwift Custom Workouts** folder!" if synced else " in the **Zwift Workouts** tab!"
+            parts.append(f"I've validated and saved your Zwift workout (`{fname}`){extra}")
+        elif kind == "athlete_note":
+            parts.append(f"I've saved your note: *{item.get('content', '')}*.")
+    return "\n\n".join(parts) if parts else None
+
+
 def _stream_openai_session(
     target: dict[str, str],
     *,
     system_instruction: str,
     prior_messages: list[dict[str, Any]],
     user_message: str,
+    same_provider_fallbacks: list[dict[str, str]] | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Run multi-round tool-calling chat turn on Groq / OpenRouter / Custom OpenAI API."""
-    is_groq = target["provider"] == "groq"
+    """
+    Run multi-round tool-calling chat turn on Groq / OpenRouter / Custom OpenAI API.
+
+    Supports **in-flight model handoff** on Round 2+ so that if Round 1 executed a tool
+    (like ``save_training_plan``) and Round 2 hits an 8,000 TPM rate limit, the follow-up
+    round hands off directly to a fresh same-provider model bucket WITHOUT restarting from
+    Round 0 or duplicating the tool call.
+    """
+    active_target = dict(target)
+    fallback_queue = [dict(t) for t in (same_provider_fallbacks or [])]
+    is_groq = active_target["provider"] == "groq"
     history_limit = 6 if is_groq else 20
     messages: list[dict[str, Any]] = [{"role": "system", "content": system_instruction}]
     for msg in prior_messages[-history_limit:]:
@@ -854,80 +924,154 @@ def _stream_openai_session(
     tools: list[dict[str, Any]] | None = coach_tools.openai_tool_declarations(compact=is_groq)
     all_text_parts: list[str] = []
     tool_call_log: list[dict[str, Any]] = []
-    prov_label = desktop_settings.PROVIDER_MAP.get(target["provider"], {}).get("short_name", target["provider"])
+    saved_artifacts: list[dict[str, Any]] = []
+    prov_label = desktop_settings.PROVIDER_MAP.get(active_target["provider"], {}).get("short_name", active_target["provider"])
     allow_reasoning_effort = True
 
-    for _rnd in range(_MAX_TOOL_ROUNDS):
+    for rnd in range(_MAX_TOOL_ROUNDS):
         round_result: dict[str, Any] | None = None
-        for attempt in range(len(_RETRY_BACKOFFS_SEC) + 1):
-            emitted_any_text = False
-            try:
-                for ev_kind, payload in _run_openai_streaming_round(
-                    target,
-                    messages,
-                    tools,
-                    allow_reasoning_effort=allow_reasoning_effort,
-                ):
-                    if ev_kind == "text":
-                        emitted_any_text = True
-                        all_text_parts.append(payload)
-                        yield {"type": "text_delta", "text": payload}
-                    elif ev_kind == "round_done":
-                        round_result = payload
+        last_exc: Exception | None = None
+        # Allow retrying with in-flight model handoff on Round 2+ (after tools already ran!)
+        while True:
+            succeeded = False
+            for attempt in range(len(_RETRY_BACKOFFS_SEC) + 1):
+                emitted_any_text = False
+                try:
+                    for ev_kind, payload in _run_openai_streaming_round(
+                        active_target,
+                        messages,
+                        tools,
+                        allow_reasoning_effort=allow_reasoning_effort,
+                    ):
+                        if ev_kind == "text":
+                            emitted_any_text = True
+                            all_text_parts.append(payload)
+                            yield {"type": "text_delta", "text": payload}
+                        elif ev_kind == "round_done":
+                            round_result = payload
+                    succeeded = True
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    err_low = str(exc).lower()
+                    if not emitted_any_text and allow_reasoning_effort and "reasoning_effort" in err_low:
+                        allow_reasoning_effort = False
+                        continue
+                    if not emitted_any_text and tools and ("tool_use_failed" in err_low or "failed to call a function" in err_low):
+                        logger.warning(
+                            "%s (%s) returned tool_use_failed; retrying cleanly without tools.",
+                            prov_label,
+                            active_target["model"],
+                        )
+                        tools = None
+                        continue
+                    if _is_transient_rate_error(exc) and not emitted_any_text and attempt < len(_RETRY_BACKOFFS_SEC):
+                        # If we have a fresh model bucket on Round 2+, hand off immediately instead of waiting!
+                        if rnd > 0 and fallback_queue:
+                            break
+                        wait_s = _extract_retry_wait_sec(exc, _RETRY_BACKOFFS_SEC[attempt])
+                        yield {"type": "status", "message": f"{prov_label} rate-limited — retrying in {wait_s:.1f}s..."}
+                        time.sleep(wait_s)
+                        continue
+                    break
+
+            if succeeded:
                 break
-            except Exception as exc:
-                err_low = str(exc).lower()
-                # Recover cleanly if a model rejects reasoning_effort or emits malformed tool JSON
-                if not emitted_any_text and allow_reasoning_effort and "reasoning_effort" in err_low:
-                    allow_reasoning_effort = False
-                    continue
-                if not emitted_any_text and tools and ("tool_use_failed" in err_low or "failed to call a function" in err_low):
-                    logger.warning("%s (%s) returned tool_use_failed; retrying cleanly without tools.", prov_label, target["model"])
+
+            # On Round 2+ (tools already ran!), hand off to next model bucket WITHOUT restarting Round 0!
+            if rnd > 0 and fallback_queue and last_exc is not None and (
+                _is_transient_rate_error(last_exc) or _is_payload_too_large(last_exc) or "404" in str(last_exc)
+            ):
+                active_target = fallback_queue.pop(0)
+                allow_reasoning_effort = True
+                # After a save tool succeeded, we don't need tool schemas to write the summary reply
+                if saved_artifacts and is_groq:
                     tools = None
-                    continue
-                if _is_transient_rate_error(exc) and not emitted_any_text and attempt < len(_RETRY_BACKOFFS_SEC):
-                    wait_s = _extract_retry_wait_sec(exc, _RETRY_BACKOFFS_SEC[attempt])
-                    yield {"type": "status", "message": f"{prov_label} rate-limited — retrying in {wait_s:.1f}s..."}
-                    time.sleep(wait_s)
-                    continue
-                raise
+                yield {
+                    "type": "status",
+                    "message": f"Continuing summary on {prov_label} ({active_target['model']})...",
+                }
+                continue
+
+            # If a save action already succeeded and all models are throttled on Round 2, show the saved result!
+            if rnd > 0 and saved_artifacts:
+                synth = _synthesize_saved_action_fallback(saved_artifacts)
+                if synth:
+                    all_text_parts.append(synth)
+                    yield {"type": "text_delta", "text": synth}
+                    round_result = {"function_calls": [], "text": synth}
+                    break
+
+            assert last_exc is not None
+            raise last_exc
 
         if round_result is None:
             break
         fcalls = round_result.get("function_calls") or []
         if not fcalls:
-            # If a reasoning model produced an empty stream with no tool calls, trigger fallback
             if not "".join(all_text_parts).strip():
-                raise RuntimeError(f"Empty response from {target['model']} (retryable)")
+                if saved_artifacts:
+                    synth = _synthesize_saved_action_fallback(saved_artifacts)
+                    if synth:
+                        all_text_parts.append(synth)
+                        yield {"type": "text_delta", "text": synth}
+                        break
+                raise RuntimeError(f"Empty response from {active_target['model']} (retryable)")
             break
 
-        # Append assistant tool_calls message
+        # Append assistant tool_calls message (compacting huge plan_content/zwo_xml on Groq Round 2!)
+        recorded_calls = []
+        for fc in fcalls:
+            raw_args = fc["raw_arguments"]
+            if is_groq and fc["name"] in ("save_training_plan", "update_training_plan", "save_zwift_workout") and len(raw_args) > 900:
+                slim = {k: (f"[{len(str(v))} chars saved]" if k in ("plan_content", "zwo_xml") else v) for k, v in (fc.get("arguments") or {}).items()}
+                raw_args = json.dumps(slim)
+            recorded_calls.append(
+                {
+                    "id": fc["id"],
+                    "type": "function",
+                    "function": {"name": fc["name"], "arguments": raw_args},
+                }
+            )
         messages.append(
             {
                 "role": "assistant",
                 "content": round_result.get("text") or None,
-                "tool_calls": [
-                    {
-                        "id": fc["id"],
-                        "type": "function",
-                        "function": {"name": fc["name"], "arguments": fc["raw_arguments"]},
-                    }
-                    for fc in fcalls
-                ],
+                "tool_calls": recorded_calls,
             }
         )
 
         # Execute each tool locally and append tool result messages
         for fc in fcalls:
             fname = str(fc["name"])
+            fargs = fc.get("arguments") or {}
             label = coach_tools.TOOL_FRIENDLY_LABELS.get(fname, f"Running {fname}")
             yield {"type": "tool_start", "name": fname, "label": label}
-            raw_res, res_text = coach_tools.execute_tool(fname, fc.get("arguments") or {})
+            raw_res, res_text = coach_tools.execute_tool(fname, fargs)
             ok = not (isinstance(raw_res, dict) and raw_res.get("error"))
             summary = _summarize_tool_result(fname, raw_res)
             entry = {"name": fname, "label": label, "ok": ok, "summary": summary}
             tool_call_log.append(entry)
             yield {"type": "tool_end", **entry}
+
+            if ok and fname in ("save_training_plan", "update_training_plan"):
+                saved_artifacts.append(
+                    {
+                        "kind": "training_plan",
+                        "title": fargs.get("title") or (raw_res.get("plan", {}) if isinstance(raw_res, dict) else {}).get("title"),
+                        "plan_content": fargs.get("plan_content") or "",
+                    }
+                )
+            elif ok and fname == "save_zwift_workout" and isinstance(raw_res, dict) and raw_res.get("saved"):
+                saved_artifacts.append(
+                    {
+                        "kind": "zwift_workout",
+                        "filename": raw_res.get("filename"),
+                        "synced_to_zwift": raw_res.get("synced_to_zwift"),
+                    }
+                )
+            elif ok and fname == "save_athlete_note":
+                saved_artifacts.append({"kind": "athlete_note", "content": fargs.get("content", "")})
 
             messages.append(
                 {
@@ -990,6 +1134,9 @@ def stream_coach_turn(session_id: str, user_message: str) -> Iterator[dict[str, 
         system_instruction = coach_tools.build_coach_system_instruction(cfg, compact=is_compact_target)
 
         streamed_any_text = False
+        same_prov_remaining = [
+            c for c in candidates[idx + 1 :] if c["provider"] == target["provider"]
+        ]
         try:
             gen = (
                 _stream_gemini_session(
@@ -1005,6 +1152,7 @@ def stream_coach_turn(session_id: str, user_message: str) -> Iterator[dict[str, 
                     system_instruction=system_instruction,
                     prior_messages=prior_messages,
                     user_message=user_message,
+                    same_provider_fallbacks=same_prov_remaining,
                 )
             )
 

@@ -260,8 +260,30 @@ def get_coaching_brief(
     active_plan = db.get_active_training_plan()
     notes = db.get_athlete_notes(active_only=True, include_expired=False)
 
+    today = date.today()
+    days_left = 6 - today.weekday()
+    next_monday = today + timedelta(days=days_left + 1)
+    upcoming_calendar: list[str] = [
+        "This wk: "
+        + ", ".join(
+            f"{(today + timedelta(days=o)).strftime('%a %b')} {(today + timedelta(days=o)).day}"
+            for o in range(days_left + 1)
+        )
+    ]
+    for wk_idx in range(1, 5):
+        ws = next_monday + timedelta(days=(wk_idx - 1) * 7)
+        upcoming_calendar.append(
+            f"Wk +{wk_idx}: "
+            + ", ".join(
+                f"{(ws + timedelta(days=d)).strftime('%a %b')} {(ws + timedelta(days=d)).day}"
+                for d in range(7)
+            )
+        )
+
     result: dict[str, Any] = {
         "as_of_date": readiness["as_of_date"],
+        "today_weekday": today.strftime("%A"),
+        "upcoming_4w_calendar": upcoming_calendar,
         "readiness": readiness,
         "recent_activities_days": clamped_days,
         "recent_activities_count": recent["count"],

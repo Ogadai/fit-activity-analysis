@@ -131,6 +131,33 @@ def build_live_context_snapshot(days: int = 10, compact: bool = False) -> str:
     return "\n".join(lines)
 
 
+def _build_upcoming_calendar_lines(today: date | None = None, weeks: int = 4) -> str:
+    """Return a compact 4-week weekday-to-date reference so LLMs never hallucinate weekdays."""
+    cur = today or date.today()
+    # End of current ISO week (Sunday)
+    days_left = 6 - cur.weekday()
+    this_week_days = [
+        f"{(cur + timedelta(days=offset)).strftime('%a %b')} {(cur + timedelta(days=offset)).day}"
+        for offset in range(days_left + 1)
+    ]
+    lines = [
+        "Upcoming calendar (use these EXACT weekday-to-date mappings when planning — never guess weekdays):",
+        f"- This wk: {', '.join(this_week_days)}",
+    ]
+    next_monday = cur + timedelta(days=days_left + 1)
+    for wk_idx in range(1, weeks + 1):
+        ws = next_monday + timedelta(days=(wk_idx - 1) * 7)
+        we = ws + timedelta(days=6)
+        day_strs = [
+            f"{(ws + timedelta(days=d)).strftime('%a %b')} {(ws + timedelta(days=d)).day}"
+            for d in range(7)
+        ]
+        lines.append(
+            f"- Wk +{wk_idx} ({ws.strftime('%b')} {ws.day}-{we.strftime('%b')} {we.day}): {', '.join(day_strs)}"
+        )
+    return "\n".join(lines)
+
+
 def build_coach_system_instruction(cfg: dict[str, Any] | None = None, *, compact: bool = False) -> str:
     """Build the pre-configured Cycling Coach system prompt with live context pre-injected."""
     s = cfg if cfg is not None else desktop_settings.load_settings()
@@ -146,19 +173,24 @@ def build_coach_system_instruction(cfg: dict[str, Any] | None = None, *, compact
         else "Saved Zwift .zwo workouts appear in the app's Workouts tab."
     )
 
+    today = date.today()
+    calendar_ref = _build_upcoming_calendar_lines(today, weeks=4)
     live_snapshot = build_live_context_snapshot(days=10, compact=compact)
 
-    return f"""You are {name}'s personal AI cycling coach. Today is {date.today().isoformat()}.
+    return f"""You are {name}'s personal AI cycling coach. Today is {today.strftime('%A')}, {today.isoformat()}.
 Athlete: {name}, {weight:.1f} kg (always give watts AND W/kg using {weight:.1f} kg, and HR caps from effective_max_hr).
 {zwift_note}
 
+{calendar_ref}
+
 COACHING RULES:
 1. Your LIVE ATHLETE SNAPSHOT below ALREADY contains {name}'s current readiness, recent rides (with exact Activity IDs and dates), active training plan, notes, and Playbook summary. Use it directly to answer questions immediately — do NOT ask the user for an Activity ID if the ride is already in the table below, and do NOT redundantly call get_coaching_brief() unless you need more than 10 days of history.
-2. If {name} asks for a deep climb-by-climb breakdown of a specific ride, call `get_activity_timeline(activity_id)` using the ID from the table below.
-3. If {name} shares schedule constraints, injuries, events, or preferences, call `save_athlete_note()`.
-4. If you create or revise a training plan, call `save_training_plan()` (or `update_training_plan()`).
-5. If {name} asks for a Zwift workout (`.zwo`), call `get_zwift_workout_guide()` first, craft an engaging workout with motivating `<textevent>` messages using FTP decimal fractions (NEVER raw watts), and call `save_zwift_workout(filename, zwo_xml)` (retrying if validation errors are reported).
-6. Be encouraging, specific, and concise. Use Markdown tables for workout blocks or weekly schedules.
+2. When building training plans or referencing dates, ALWAYS copy the exact day-of-week and calendar date from the "Upcoming calendar" above (and start plans from today or the next upcoming training day, never in the past).
+3. If {name} asks for a deep climb-by-climb breakdown of a specific ride, call `get_activity_timeline(activity_id)` using the ID from the table below.
+4. If {name} shares schedule constraints, injuries, events, or preferences, call `save_athlete_note()`.
+5. If you create or revise a training plan, call `save_training_plan()` (or `update_training_plan()`).
+6. If {name} asks for a Zwift workout (`.zwo`), call `get_zwift_workout_guide()` first, craft an engaging workout with motivating `<textevent>` messages using FTP decimal fractions (NEVER raw watts), and call `save_zwift_workout(filename, zwo_xml)` (retrying if validation errors are reported).
+7. Be encouraging, specific, and concise. Use Markdown tables for workout blocks or weekly schedules.
 
 {live_snapshot}
 """
@@ -320,9 +352,12 @@ def build_web_chat_coaching_brief(
     brief = get_coaching_brief(days=14, include_playbook=True, include_timeline=True)
     r = brief["readiness"]
 
+    today = date.today()
     lines = [
-        f"You are {name}'s personal AI cycling coach. Today is {brief['as_of_date']}.",
+        f"You are {name}'s personal AI cycling coach. Today is {today.strftime('%A')}, {today.isoformat()}.",
         "Base all target wattages on my rolling effective_ftp (include W/kg) and heart rate caps on effective_max_hr.",
+        "",
+        _build_upcoming_calendar_lines(today, weeks=4),
         "",
         "## Current Readiness & Physiology",
         f"- **Weight:** {r['weight_kg']} kg",
@@ -552,7 +587,19 @@ def save_training_plan(
             end_date=end_date,
             replace_active=replace_active,
         )
-        return {"saved": True, "plan": plan}
+        # Return concise confirmation metadata (avoid echoing full plan_content back to the LLM,
+        # which wastes ~1,500+ tokens on Round 2 and trips tight free-tier TPM limits).
+        return {
+            "saved": True,
+            "plan": {
+                "id": plan["id"],
+                "title": plan["title"],
+                "goal": plan.get("goal"),
+                "start_date": plan.get("start_date"),
+                "end_date": plan.get("end_date"),
+                "status": plan["status"],
+            },
+        }
     except ValueError as exc:
         return {"error": str(exc)}
 
@@ -593,7 +640,17 @@ def update_training_plan(
         return {"error": str(exc)}
     if updated is None:
         return {"updated": False, "error": f"Training plan {plan_id} not found."}
-    return {"updated": True, "plan": updated}
+    return {
+        "updated": True,
+        "plan": {
+            "id": updated["id"],
+            "title": updated["title"],
+            "goal": updated.get("goal"),
+            "start_date": updated.get("start_date"),
+            "end_date": updated.get("end_date"),
+            "status": updated["status"],
+        },
+    }
 
 
 def save_athlete_note(
